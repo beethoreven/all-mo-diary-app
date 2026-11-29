@@ -1,32 +1,269 @@
-# 全心日記（all-mo-diary-app）
+# 中文
 
-一天一篇的 Android 日記 App（Flutter）。
+## 全心日記 — Android App
 
-## 開發
+一天一篇的 Android 日記 App（Flutter）。日記存在手機上，可以選擇備份到使用者自己的 Google 雲端硬碟。這份文件分成兩個獨立的部分，請依需求閱讀:
 
-- Flutter 3.47.9、Dart 3.13.7（`pubspec.yaml` 釘住；套件一律釘當下最新正式版）。
-- 第一次或改了 `lib/data/database.dart` 之後：`dart run build_runner build`
-- 測試：`flutter test`（單元測試＋畫面流程測試，資料庫用記憶體裡的 SQLite）
-- 建置：`flutter build apk --debug`；正式版需要 `android/key.properties`（不進 git），沒有時會擋下來，只在自己模擬器試 release 可設 `AMD_ALLOW_DEBUG_SIGNING=1`。
-- 模擬器上的影片測試（單元測試碰不到 App 自己的 Android 影片程式，這一項要在模擬器上實際跑；需要 ffmpeg 與 adb）：
-  1. `flutter build apk --debug`，再 `adb -s emulator-5554 install -r build/app/outputs/flutter-apk/app-debug.apk`
-  2. `tool/video_samples.sh emulator-5554`：用 ffmpeg 產生測試影片，放進 App 的資料夾
-  3. `flutter test integration_test/video_channel_test.dart -d emulator-5554`
+- **[專案報告](#專案報告)**：App 做什麼、資料放在哪裡、為什麼這樣設計
+- **[架設 SOP](#架設-sop)**：在本機建置、測試、打包正式版的步驟
 
-  **只能在模擬器上跑，不要對著裝了正式版的手機跑。** `flutter test` 遇到簽章不同的既有 App 會先把它移除再安裝測試版，測試結束後也會移除 App；App 一移除，手機上的日記就沒了。電腦同時接著手機時，每個指令都要指定模擬器（`-s`／`-d`）。`tool/video_samples.sh` 遇到不是模擬器的裝置會直接停下來。
+這兩部分刻意分開，不要交叉閱讀；報告是背景知識，SOP 是操作手冊。
 
-  模擬器要用主機的顯示卡（`emulator -avd <名稱> -gpu host`）：影片縮小的過程用到 OpenGL，純軟體繪圖的模擬器會慢到逾時。
-- Media3（影片縮小與播放）的版本只寫在 `android/build.gradle.kts` 一個地方，App 自己的程式和 `video_player` 套件用同一版。
+---
 
-## 結構
+## 專案報告
+
+### 這是什麼
+
+每天寫一篇日記，可以加圖片與影片、用行事曆與搜尋回頭找。沒有帳號也能用；登入 Google 之後才有雲端備份、匯出匯入、意見回饋這些功能。
+
+### 系統架構
+
+```
+all-mo-diary/                    ← meta repo，本身不部署
+├── all-mo-diary-app/            ← 本 repo，Flutter Android App
+├── all-mo-diary-web/            ← 網站與管理後台（GitHub Pages）
+└── router-backend/              ← 共用後端（Render），全心日記的 API 在 /all-mo-diary
+```
+
+App 只在三件事上用到後端：每天一次的檢查（強制更新門檻、公告、字體清單）、意見回饋、用 Google 登入換 App 自己的通行證。日記內容從來不送到後端。
+
+### 日記只在使用者手上
+
+- 日記存在手機的資料庫（drift／SQLite）。
+- 雲端備份放在使用者自己的 Google 雲端硬碟：日記放在 App 專用、使用者看不到的區域（`drive.appdata`），圖片與影片放在看得到的「全心日記」資料夾，手機遺失時照片還看得到。雲端的權限只在使用者打開對應的開關時才要求。
+- 刪除會留下標記，另一支手機不會把刪掉的日記同步回來；任何手機上的資料，都要等它依賴的雲端步驟確定成功才刪。
+
+### 匯出檔整份加密
+
+匯出把所有日記、圖片、影片打包成一個檔案放到使用者的雲端硬碟，整份用 AES-256-GCM 加密：每 1 MiB 一段個別加密，換掉、調換或截掉任何一段都解不開。金鑰放在 App 專用的雲端區域，我們拿不到，所以只有同一個 Google 帳號能匯入。檔名不帶個人資訊。
+
+### 登入撐過關掉再打開
+
+使用者按「登入」後，App 記住是哪個帳號，並用 Google 的 ID Token 跟後端換一張 App 自己的通行證存在手機上。之後打開 App 直接是登入狀態，不靠 Google 的靜默登入決定有沒有登入；只有按「登出」才登出。通行證失效時，雲端硬碟照常能用，只有用到後端的功能要再按一次登入。
+
+### 圖片與影片
+
+- 圖片從相簿選進來時轉正、去掉 EXIF（包含拍攝地點），縮到畫面高度的 1/3。
+- 影片最長 2 分鐘，用 Media3 Transformer 剪長度並縮成跟圖片一樣的大小，不保留拍攝地點；第一個畫面存成封面圖，所以顯示日記不用先下載影片。Media3 的版本只寫在 `android/build.gradle.kts` 一個地方，App 自己的程式和 `video_player` 用同一版。
+
+### 從網路來的東西都有上限
+
+- **強制更新的下載網址**由後端提供，但 App 只開官方網站或這個 repo 的 Release 頁面；其他網址一律不開，就算後端被入侵也一樣。被強制更新擋住時，仍然可以先匯出日記。
+- **字體**從字體清單下載：邊下載邊解壓、算 SHA-256，超過 64 MB 就中止，雜湊對得上才留下。
+- **意見回饋**只在使用者按「確認送出」後才送；附上的記錄檔會遮掉 email、token 這類內容，整包有大小上限。
+
+### 檔案結構
 
 | 路徑 | 內容 |
 |---|---|
-| `lib/core/` | 限制常數、日期（台灣時間）、文字規則 |
+| `lib/core/` | 限制常數、日期（台灣時間）、文字規則、記錄檔 |
 | `lib/data/` | drift 資料庫（日記、草稿、設定）與 `Store` |
-| `lib/domain/` | 日記內文（Quill Delta）、搜尋與篩選、月曆格子 |
-| `lib/services/image_service.dart` | 從相簿選圖、轉正去 EXIF、縮成畫面高度 1/3 |
-| `lib/services/video_service.dart` | 從相簿選影片、縮成跟圖片一樣的大小（最長 2 分鐘）、第一個畫面存成封面圖 |
-| `android/.../VideoChannel.kt` | 影片的 Android 程式：系統相簿選擇器、用 Media3 Transformer 剪長度與縮小（不保留拍攝地點）、取單一畫面 |
-| `lib/ui/editor/video_*.dart` | 剪長度畫面、處理進度、全螢幕播放 |
-| `lib/ui/` | 頂部列與頁籤、行事曆、篩選、搜尋、日記畫面（新建／檢視／編輯）、App 設定 |
+| `lib/domain/` | 日記內文（Quill Delta）、搜尋與篩選、月曆格子、字體清單 |
+| `lib/services/` | 登入、後端呼叫、每日檢查、雲端同步、匯出匯入與加密、字體、圖片、影片、意見回饋 |
+| `lib/ui/` | 頂部列與頁籤、行事曆、篩選、搜尋、日記畫面（新建／檢視／編輯）、設定、強制更新畫面 |
+| `android/.../VideoChannel.kt` | 影片的 Android 程式：系統相簿選擇器、剪長度與縮小、取單一畫面 |
+| `test/`、`integration_test/` | 單元與畫面流程測試；影片的整合測試 |
+
+### 已知限制
+
+- 只有 Android。
+- 還沒上架 Google Play，APK 從網站下載，第一次安裝要允許「安裝不明應用程式」。
+- 影片的 Android 程式單元測試碰不到，要在模擬器上跑整合測試。
+
+---
+
+# 架設 SOP / Setup Guide
+
+## Part A. 本機建置與測試
+
+### 1. 準備工具
+
+- Flutter：版本釘在 `pubspec.yaml`（`environment.flutter`），請裝同一版。
+- Android SDK 與一個 Android 模擬器（Android Studio 裝好就有）。
+- 影片的整合測試另外需要 `ffmpeg` 與 `adb`。
+
+### 2. 取得套件、產生資料庫程式
+
+```bash
+flutter pub get
+dart run build_runner build
+```
+
+第一次，以及改過 `lib/data/database.dart` 之後，都要跑 `build_runner`。
+
+### 3. 跑測試
+
+```bash
+flutter test
+```
+
+單元測試與畫面流程測試，資料庫用記憶體裡的 SQLite，不需要手機或網路。
+
+### 4. 影片的整合測試（只在模擬器上跑）
+
+```bash
+flutter build apk --debug
+adb -s emulator-5554 install -r build/app/outputs/flutter-apk/app-debug.apk
+tool/video_samples.sh emulator-5554
+flutter test integration_test/video_channel_test.dart -d emulator-5554
+```
+
+- **不要對著裝了正式版的手機跑。** `flutter test` 遇到簽章不同的 App 會先移除再安裝測試版，結束後也會移除 App；App 一移除，手機上的日記就沒了。電腦同時接著手機時，每個指令都要指定模擬器（`-s`／`-d`）。`tool/video_samples.sh` 遇到不是模擬器的裝置會直接停下來。
+- 模擬器要用主機的顯示卡（`emulator -avd <名稱> -gpu host`）：影片縮小用到 OpenGL，純軟體繪圖會慢到逾時。
+
+### 5. 連到別的後端（選用）
+
+後端網址與 Google 用戶端 ID 寫在 `lib/core/env.dart`，都不是秘密。要接測試用的後端時，建置時加：
+
+```bash
+flutter run --dart-define=AMD_API_BASE=<後端網址> --dart-define=AMD_WEB_CLIENT_ID=<用戶端 ID>
+```
+
+## Part B. 打包正式版
+
+1. 準備簽章金鑰，在 `android/key.properties` 寫金鑰檔的位置與密碼。這個檔案和金鑰檔都不進 git。
+2. 打包：
+
+   ```bash
+   flutter build apk --release
+   ```
+
+3. 沒有 `android/key.properties` 時，正式版建置會直接失敗，避免用除錯金鑰簽的 APK 被裝到別人的手機上。只想在自己的模擬器試正式版時，可以設 `AMD_ALLOW_DEBUG_SIGNING=1`。
+4. 產出在 `build/app/outputs/flutter-apk/app-release.apk`。放到網站下載的步驟，見 `all-mo-diary-web` 的 README。
+
+---
+
+# English
+
+## all-mo-diary — Android App
+
+A one-entry-a-day diary app for Android (Flutter). Diaries stay on the phone, with an optional backup to the user's own Google Drive. This document has two independent parts; read whichever you need:
+
+- **[Project Report](#project-report)**: what the app does, where the data lives, and why it is designed this way
+- **[Setup Guide](#setup-guide)**: building, testing and packaging a release locally
+
+The two parts are deliberately separate; the report is background, the guide is the manual.
+
+---
+
+## Project Report
+
+### What This Is
+
+Write one diary entry a day, add images and videos, and find old entries through the calendar and search. It works without an account; signing in with Google adds cloud backup, export and import, and feedback.
+
+### Architecture
+
+```
+all-mo-diary/                    ← meta repo, not deployed
+├── all-mo-diary-app/            ← this repo, the Flutter Android app
+├── all-mo-diary-web/            ← website and admin console (GitHub Pages)
+└── router-backend/              ← shared backend (Render); the all-mo-diary API is under /all-mo-diary
+```
+
+The app uses the backend for three things only: a once-a-day check (forced-update threshold, announcement, font list), feedback, and trading a Google sign-in for the app's own pass. Diary contents are never sent to the backend.
+
+### Diaries Stay With the User
+
+- Diaries live in a database on the phone (drift / SQLite).
+- Cloud backup goes to the user's own Google Drive: diaries in the app's hidden area (`drive.appdata`), images and videos in a visible "全心日記" folder so photos survive a lost phone. Drive permissions are requested only when the user turns the matching switch on.
+- Deleting leaves a marker so another phone can't sync a deleted diary back; nothing on a phone is deleted until the cloud step it depends on has verifiably succeeded.
+
+### The Export File Is Encrypted as a Whole
+
+Export packs every diary, image and video into one file in the user's Drive, encrypted with AES-256-GCM in 1 MiB segments: replacing, reordering or cutting off any segment makes it undecryptable. The key lives in the app's hidden Drive area, out of our reach, so only the same Google account can import the file. The file name carries no personal information.
+
+### Sign-In Survives Closing the App
+
+When the user taps "登入" (sign in), the app remembers the account and trades Google's ID token for the app's own pass, kept on the phone. Opening the app later starts signed in; Google's silent sign-in never decides whether the user is signed in, and only "登出" (sign out) signs out. If the pass expires, Drive keeps working; only the backend features ask for another tap on sign-in.
+
+### Images and Videos
+
+- Images picked from the gallery are rotated upright, stripped of EXIF (including location) and scaled to a third of the screen height.
+- Videos are at most 2 minutes, trimmed and scaled to the image size with Media3 Transformer, without location; the first frame is saved as a cover image, so a diary shows without downloading its videos. The Media3 version is set in one place only, `android/build.gradle.kts`, shared by the app's own code and `video_player`.
+
+### Everything From the Network Has a Limit
+
+- **The forced-update download link** comes from the backend, but the app opens only the official website or this repo's Release pages; any other address is refused, even if the backend were compromised. A user blocked by a forced update can still export their diaries first.
+- **Fonts** download from the font list: decompressed and hashed with SHA-256 while downloading, stopped past 64 MB, and kept only when the hash matches.
+- **Feedback** is sent only after the user taps "確認送出" (confirm); attached logs have e-mails and tokens masked, and the whole bundle has a size limit.
+
+### File Structure
+
+| Path | Content |
+|---|---|
+| `lib/core/` | Limits, dates (Taiwan time), text rules, logging |
+| `lib/data/` | drift database (diaries, drafts, settings) and `Store` |
+| `lib/domain/` | Diary content (Quill Delta), search and filters, calendar grid, font list |
+| `lib/services/` | Sign-in, backend calls, daily check, cloud sync, export/import and encryption, fonts, images, videos, feedback |
+| `lib/ui/` | Top bar and tabs, calendar, filters, search, diary screens (new / view / edit), settings, forced-update screen |
+| `android/.../VideoChannel.kt` | The app's Android video code: system gallery picker, trimming and scaling, single frames |
+| `test/`, `integration_test/` | Unit and screen-flow tests; video integration tests |
+
+### Known Limitations
+
+- Android only.
+- Not yet on Google Play; the APK downloads from the website, and the first install asks to allow "install unknown apps".
+- Unit tests can't reach the app's Android video code; it needs the integration tests on an emulator.
+
+---
+
+# Setup Guide
+
+## Part A. Local build and tests
+
+### 1. Tools
+
+- Flutter: the version is pinned in `pubspec.yaml` (`environment.flutter`); install the same one.
+- The Android SDK and an Android emulator (they come with Android Studio).
+- The video integration tests also need `ffmpeg` and `adb`.
+
+### 2. Packages and generated database code
+
+```bash
+flutter pub get
+dart run build_runner build
+```
+
+Run `build_runner` the first time and after every change to `lib/data/database.dart`.
+
+### 3. Tests
+
+```bash
+flutter test
+```
+
+Unit and screen-flow tests, with an in-memory SQLite database; no phone or network needed.
+
+### 4. Video integration tests (emulator only)
+
+```bash
+flutter build apk --debug
+adb -s emulator-5554 install -r build/app/outputs/flutter-apk/app-debug.apk
+tool/video_samples.sh emulator-5554
+flutter test integration_test/video_channel_test.dart -d emulator-5554
+```
+
+- **Never run them against a phone with the release app.** `flutter test` removes an app with a different signature before installing the test build, and removes the app again at the end; removing the app deletes the diaries on the phone. With a phone also connected, name the emulator in every command (`-s` / `-d`). `tool/video_samples.sh` stops on any device that isn't an emulator.
+- The emulator needs the host GPU (`emulator -avd <name> -gpu host`): video scaling uses OpenGL, and software rendering is slow enough to time out.
+
+### 5. Another backend (optional)
+
+The backend address and Google client ID are in `lib/core/env.dart`; neither is secret. To use a test backend, add at build time:
+
+```bash
+flutter run --dart-define=AMD_API_BASE=<backend address> --dart-define=AMD_WEB_CLIENT_ID=<client ID>
+```
+
+## Part B. Release build
+
+1. Prepare a signing key and put the key file's location and passwords in `android/key.properties`. Neither this file nor the key file goes into git.
+2. Build:
+
+   ```bash
+   flutter build apk --release
+   ```
+
+3. Without `android/key.properties` the release build fails, so a debug-signed APK can never end up on someone's phone. To try a release build on your own emulator only, set `AMD_ALLOW_DEBUG_SIGNING=1`.
+4. The output is `build/app/outputs/flutter-apk/app-release.apk`. Publishing it on the website is in the `all-mo-diary-web` README.
