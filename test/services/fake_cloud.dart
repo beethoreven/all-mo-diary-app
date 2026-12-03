@@ -88,9 +88,23 @@ class FakeCloud implements CloudStore {
   /// Uploads arrive with their last byte changed (damaged on the way).
   bool corruptUploads = false;
 
+  /// Uploads wait for this (when set) before anything is stored; it may throw to fail one.
+  Future<void> Function(String name)? beforeUpload;
+
+  /// The most uploads that were under way at the same moment.
+  int mostUploadsAtOnce = 0;
+  int _uploading = 0;
+
   @override
   Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
     _check();
+    _uploading++;
+    if (_uploading > mostUploadsAtOnce) mostUploadsAtOnce = _uploading;
+    try {
+      await beforeUpload?.call(name);
+    } finally {
+      _uploading--;
+    }
     final bytes = <int>[];
     await for (final chunk in data) {
       bytes.addAll(chunk);

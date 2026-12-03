@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -106,7 +107,9 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
         );
       },
     );
-    if (result.files > 0) await ref.read(syncEngineProvider).syncNow();
+    // Not waited for: with cloud storage on, this pass uploads every imported image and video,
+    // which can take hours. The import itself is done; the sync shows its own state.
+    if (result.files > 0) unawaited(ref.read(syncEngineProvider).syncNow());
     if (!context.mounted) return;
     final diaries = '新增 ${result.added} 篇'
         '${result.replaced > 0 ? '、取代 ${result.replaced} 篇' : ''}${result.kept > 0 ? '、保留手機上的 ${result.kept} 篇' : ''}';

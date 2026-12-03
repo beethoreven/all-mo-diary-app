@@ -430,13 +430,13 @@ class SyncEngine extends ChangeNotifier {
     final used = await store.usedMediaIds();
     final uploaded = {for (final k in MediaKind.values) k: 0};
     var removed = 0;
+    final toUpload = {for (final k in MediaKind.values) k: <MediaRow>[]};
     for (final row in await store.mediaRows()) {
       final kind = MediaKind.of(row.kind);
       final inDiary = used.diaries.contains(row.id);
       final inDraft = used.drafts.contains(row.id);
       if (row.cloudFileId == null && row.hasLocal && inDiary) {
-        final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
-        if (await _upload(cloud, folder, row)) uploaded[kind] = uploaded[kind]! + 1;
+        toUpload[kind]!.add(row);
       } else if (row.cloudFileId != null && row.hasLocal && inDiary && !inDraft) {
         // Already in the cloud (e.g. switched off and on again): just free the phone's copy.
         await _freeLocal(row.id, kind, row.cloudMd5);
@@ -448,8 +448,44 @@ class SyncEngine extends ChangeNotifier {
         removed++;
       }
     }
+    // Uploads last, images several at a time: an image is a few hundred KB, so one after another
+    // most of the time goes to waiting for Drive's answers, not to sending. A video goes alone: it
+    // is large, and each one in flight holds a piece of it in memory (DriveStore.uploadChunkSize).
+    for (final kind in MediaKind.values) {
+      final rows = toUpload[kind]!;
+      if (rows.isEmpty) continue;
+      final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
+      await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
+        if (await _upload(cloud, folder, row)) uploaded[kind] = uploaded[kind]! + 1;
+      });
+    }
     AppLog.info('sync.media',
         {'up': uploaded[MediaKind.image], 'up_videos': uploaded[MediaKind.video], 'removed': removed});
+  }
+
+  /// How many images go up at the same time.
+  static const imageUploadsAtOnce = 4;
+
+  /// Runs [run] over [items], at most [atOnce] at a time. After a failure nothing new starts; the
+  /// ones in flight finish (each upload frees the phone's copy only after its own check), then
+  /// the first failure is thrown, as it would be one at a time.
+  static Future<void> _together<T>(List<T> items, int atOnce, Future<void> Function(T item) run) async {
+    var next = 0;
+    (Object, StackTrace)? failure;
+    Future<void> worker() async {
+      while (failure == null && next < items.length) {
+        final item = items[next++];
+        try {
+          await run(item);
+        } catch (e, st) {
+          failure ??= (e, st);
+        }
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < atOnce && i < items.length; i++) worker()]);
+    final failed = failure;
+    if (failed != null) Error.throwWithStackTrace(failed.$1, failed.$2);
   }
 
   /// The file's MD5, read in pieces: a video is tens of megabytes.

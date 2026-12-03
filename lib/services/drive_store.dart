@@ -85,6 +85,12 @@ class GoogleDriveStore implements CloudStore {
   static const _normalTimeout = Duration(seconds: 60);
   static const _transferTimeout = Duration(minutes: 30);
 
+  /// How much of a large file goes up in one request. Each piece waits for Drive's answer before
+  /// the next one starts, so with the library's 1 MB a video spends most of its upload waiting,
+  /// worst on a mobile network. A piece is held in memory while it is sent. Drive wants a multiple
+  /// of 256 KB.
+  static const uploadChunkSize = 8 * 1024 * 1024;
+
   Future<T> _call<T>(Future<T> Function(drive.DriveApi api) action,
       {bool retried = false, Duration timeout = _normalTimeout}) async {
     // 不跳授權畫面時,拿權杖也要有時間上限(系統沒有回應時不要讓呼叫的人一直等);
@@ -234,7 +240,9 @@ class GoogleDriveStore implements CloudStore {
       _call((api) async => _file(await api.files.create(
             drive.File(name: name, parents: [folderId]),
             uploadMedia: drive.Media(data, length, contentType: mime),
-            uploadOptions: length > 5 * 1024 * 1024 ? drive.ResumableUploadOptions() : drive.UploadOptions.defaultOptions,
+            uploadOptions: length > 5 * 1024 * 1024
+                ? drive.ResumableUploadOptions(chunkSize: uploadChunkSize)
+                : drive.UploadOptions.defaultOptions,
             $fields: _fields,
           )), timeout: _transferTimeout);
 

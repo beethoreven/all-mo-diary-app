@@ -145,6 +145,58 @@ void main() {
     expect(await shown!.readAsBytes(), List.generate(2000, (i) => i % 251));
   });
 
+  group('many images', () {
+    Future<List<String>> tenImages() async {
+      final ids = <String>[];
+      for (var i = 0; i < 10; i++) {
+        ids.add(await addImage(a));
+        await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(ids.last)));
+      }
+      return ids;
+    }
+
+    test('go up several at a time, and each is freed on the phone only once it is in the cloud', () async {
+      final ids = await tenImages();
+      cloud.beforeUpload = (_) => Future<void>.delayed(const Duration(milliseconds: 5));
+      await a.sync.setDiariesOn(true);
+      await a.sync.setMediaOn(true);
+      expect(a.sync.state, SyncState.ok);
+      expect(cloud.mostUploadsAtOnce, SyncEngine.imageUploadsAtOnce);
+      for (final id in ids) {
+        expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+        expect(await a.store.imageFile(id).exists(), isFalse);
+      }
+    });
+
+    test('one upload failing stops the pass without losing an image; the next pass sends the rest once', () async {
+      final ids = await tenImages();
+      var started = 0;
+      cloud.beforeUpload = (_) async {
+        final nth = ++started;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        if (nth == 3) throw const CloudError('network', '連不上');
+      };
+      await a.sync.setDiariesOn(true);
+      await a.sync.setMediaOn(true);
+      expect(a.sync.state, SyncState.error);
+      expect(started, lessThan(ids.length), reason: 'nothing new starts after a failure');
+      final sent = cloud.files.values.where((f) => f.name.endsWith('.jpg')).length;
+      expect(sent, greaterThan(0), reason: 'the uploads under way when one failed still finish');
+      for (final id in ids) {
+        final inCloud = cloud.files.values.any((f) => f.name == '$id.jpg');
+        expect(await a.store.imageFile(id).exists(), !inCloud, reason: 'on the phone until it is in the cloud');
+      }
+
+      cloud.beforeUpload = null;
+      await a.sync.syncNow();
+      expect(a.sync.state, SyncState.ok);
+      for (final id in ids) {
+        expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+        expect(await a.store.imageFile(id).exists(), isFalse);
+      }
+    });
+  });
+
   test('an image is shown from the cloud only while it can be fetched; offline it is null, not a hang', () async {
     final id = await addImage(a);
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
