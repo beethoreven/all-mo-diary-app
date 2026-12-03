@@ -18,14 +18,19 @@ import 'package:allmodiary/state/providers.dart';
 import 'package:allmodiary/ui/editor/toolbar.dart';
 import 'package:allmodiary/ui/editor/video_player_page.dart';
 import 'package:allmodiary/ui/editor/video_trim_page.dart';
+import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+import 'package:image_picker/image_picker.dart' show XFile;
+import 'package:path/path.dart' as p;
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
@@ -326,6 +331,72 @@ void main() {
     await tester.tap(find.text('好'));
     await settle(tester);
     expect(find.text('設定名字'), findsOneWidget);
+  });
+
+  appTest('importing a transfer package from the page brings its diaries in; the copy the picker made of the file '
+      'doesn\'t stay, imported or refused', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    // The app's cache folder, where Android's picker puts a copy of whatever is picked.
+    final cache = Directory.systemTemp.createTempSync('amd_ui_cache_');
+    final paths = PathProviderPlatform.instance, pickers = FilePickerPlatform.instance;
+    final picker = _FilePicker();
+    PathProviderPlatform.instance = _CacheFolder(cache.path);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() {
+      PathProviderPlatform.instance = paths;
+      FilePickerPlatform.instance = pickers;
+      cache.deleteSync(recursive: true);
+    });
+    File copyOf(String name, Map<String, List<int>> entries) {
+      final archive = Archive();
+      entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+      return File(p.join(cache.path, 'file_picker', '3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d', name))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    final store = await pumpApp(tester, signedIn: true, overrides: [syncWith(FakeCloud())]);
+    final service =
+        ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
+    await settle(tester);
+    await tester.tap(find.text('匯入/匯出'));
+    await settle(tester);
+
+    /// Picks [file] for 匯入 and waits until the import has said [message] and finished with the file.
+    Future<void> importFile(File file, String message) async {
+      picker.next = file.path;
+      await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+      // The import reads and writes real files, so it gets turns until it is done. A spinner shows
+      // meanwhile, so no pumpAndSettle.
+      var said = false;
+      for (var i = 0; i < 300 && !(said && service.step.value == null && !file.existsSync()); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+        said = said || find.textContaining(message).evaluate().isNotEmpty;
+      }
+      expect(said, isTrue, reason: 'the page should say「$message」');
+      expect(service.step.value, isNull);
+      await settle(tester);
+    }
+
+    final package = copyOf('transfer.zip', {
+      'data.json': utf8.encode(jsonEncode({
+        'format_version': 2,
+        'user_name': null,
+        'diaries': [
+          {'id': 'd-moved', 'day': '2026-11-10', 'title': '搬過來的', 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+        ],
+      })),
+    });
+    await importFile(package, '匯入完成：新增 1 篇');
+    expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '搬過來的');
+    expect(package.existsSync(), isFalse, reason: 'a transfer package is not encrypted: its copy must not stay');
+
+    final photos = copyOf('photos.zip', {'a.jpg': [1, 2]});
+    await importFile(photos, '這不是全心日記的匯出檔');
+    expect(photos.existsSync(), isFalse, reason: 'a refused file\'s copy doesn\'t stay either');
+    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
   });
 
   group('changing month', () {
@@ -723,6 +794,63 @@ Future<void> settle(WidgetTester tester) async {
     EnginePhase.sendSemanticsUpdate,
     const Duration(seconds: 5),
   );
+}
+
+/// The phone's folders in tests: only the cache folder, at [cache].
+class _CacheFolder extends PathProviderPlatform {
+  _CacheFolder(this.cache);
+
+  final String cache;
+
+  @override
+  Future<String?> getTemporaryPath() async => cache;
+}
+
+/// The system file picker: hands over the file at [next], or nothing.
+class _FilePicker extends FilePickerPlatform {
+  String? next;
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => [if (next != null) _PickedFile(next!)];
+}
+
+final class _PickedFile extends PlatformFile {
+  _PickedFile(this._path);
+
+  final String _path;
+
+  @override
+  String get name => p.basename(_path);
+
+  @override
+  Uri get uri => Uri.file(_path);
+
+  @override
+  XFile get xFile => XFile(_path);
+
+  @override
+  int? lengthSync() => File(_path).lengthSync();
+
+  @override
+  Future<int?> length() => File(_path).length();
+
+  @override
+  Future<Uint8List> readAsBytes() => File(_path).readAsBytes();
+
+  @override
+  Stream<Uint8List> readAsByteStream() => File(_path).openRead().map(Uint8List.fromList);
 }
 
 /// No real Google in tests; counts silent sign-in attempts, which the app must never make on launch.

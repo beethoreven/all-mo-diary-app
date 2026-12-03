@@ -13,6 +13,7 @@ import 'app.dart';
 import 'core/log.dart';
 import 'data/database.dart';
 import 'data/store.dart';
+import 'services/cache_leftovers.dart';
 import 'services/daily_check.dart';
 import 'services/diagnostics.dart';
 import 'services/font_licenses.dart';
@@ -56,6 +57,9 @@ Future<void> main() async {
   unawaited(store.cleanupMedia());
   final fonts = FontManager(Directory(p.join(support.path, 'fonts')));
   unawaited(fonts.cleanupPartials());
+  // The pickers' copies and the scratch folder of an export or import that earlier runs left in
+  // the cache folder (the app closed mid-way, or a version that didn't remove them).
+  unawaited(const CacheLeftovers().sweep());
   // Restores the remembered account and pass from the database; never asks Google for a silent
   // sign-in (that fails on real phones and shows an account picker).
   final auth = createAuthService(store);

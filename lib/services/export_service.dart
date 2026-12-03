@@ -177,7 +177,8 @@ class ExportService {
     final bool decrypted;
     if (parsed == null) {
       if (!await _isZip(file)) throw const ExportProblem('這不是全心日記的匯出檔');
-      // Read in place; the picked file is the user's and stays.
+      // Read in place and left where it is. When it is a picker's copy and not the user's own file,
+      // the import page removes it (cache_leftovers.dart).
       zipFile = file;
       decrypted = false;
       await tmpDir.create(recursive: true);

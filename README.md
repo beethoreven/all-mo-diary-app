@@ -38,6 +38,12 @@ App 只在三件事上用到後端：每天一次的檢查（強制更新門檻�
 
 匯出把所有日記、圖片、影片打包成一個檔案放到使用者的雲端硬碟，整份用 AES-256-GCM 加密：每 1 MiB 一段個別加密，換掉、調換或截掉任何一段都解不開。金鑰放在 App 專用的雲端區域，我們拿不到，所以只有同一個 Google 帳號能匯入。檔名不帶個人資訊。
 
+匯入另外接受沒加密的「轉移包」：內容相同的 zip，在電腦上做出來，用來把其他 App 的日記搬進來。App 自己不會匯出這種檔案。
+
+### 選進來的檔案不留副本
+
+Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本；App 啟動時也會清掉之前留下的，包含匯入或匯出到一半被關掉留下的暫存檔。只刪暫存區裡的東西，使用者自己的檔案不動。
+
 ### 登入撐過關掉再打開
 
 使用者按「登入」後，App 記住是哪個帳號，並用 Google 的 ID Token 跟後端換一張 App 自己的通行證存在手機上。之後打開 App 直接是登入狀態，不靠 Google 的靜默登入決定有沒有登入；只有按「登出」才登出。通行證失效時，雲端硬碟照常能用，只有用到後端的功能要再按一次登入。
@@ -60,7 +66,7 @@ App 只在三件事上用到後端：每天一次的檢查（強制更新門檻�
 | `lib/core/` | 限制常數、日期（台灣時間）、文字規則、記錄檔 |
 | `lib/data/` | drift 資料庫（日記、草稿、設定）與 `Store` |
 | `lib/domain/` | 日記內文（Quill Delta）、搜尋與篩選、月曆格子、字體清單 |
-| `lib/services/` | 登入、後端呼叫、每日檢查、雲端同步、匯出匯入與加密、字體、圖片、影片、意見回饋 |
+| `lib/services/` | 登入、後端呼叫、每日檢查、雲端同步、匯出匯入與加密、字體、圖片、影片、意見回饋、暫存區清理 |
 | `lib/ui/` | 頂部列與頁籤、行事曆、篩選、搜尋、日記畫面（新建／檢視／編輯）、設定、強制更新畫面 |
 | `android/.../VideoChannel.kt` | 影片的 Android 程式：系統相簿選擇器、剪長度與縮小、取單一畫面 |
 | `test/`、`integration_test/` | 單元與畫面流程測試；影片的整合測試 |
@@ -174,6 +180,12 @@ The app uses the backend for three things only: a once-a-day check (forced-updat
 
 Export packs every diary, image and video into one file in the user's Drive, encrypted with AES-256-GCM in 1 MiB segments: replacing, reordering or cutting off any segment makes it undecryptable. The key lives in the app's hidden Drive area, out of our reach, so only the same Google account can import the file. The file name carries no personal information.
 
+Import also takes a "transfer package": a zip with the same contents, not encrypted, made on a computer to bring diaries from another app. The app itself never exports one.
+
+### Picked Files Leave No Copy
+
+Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. For a file being imported and for the original of a picture added to a diary, that copy is removed as soon as it has been read; at start-up the app also clears what earlier runs left, including the scratch files of an import or export that was cut short. Only things in the cache folder are removed; the user's own files are untouched.
+
 ### Sign-In Survives Closing the App
 
 When the user taps "登入" (sign in), the app remembers the account and trades Google's ID token for the app's own pass, kept on the phone. Opening the app later starts signed in; Google's silent sign-in never decides whether the user is signed in, and only "登出" (sign out) signs out. If the pass expires, Drive keeps working; only the backend features ask for another tap on sign-in.
@@ -196,7 +208,7 @@ When the user taps "登入" (sign in), the app remembers the account and trades 
 | `lib/core/` | Limits, dates (Taiwan time), text rules, logging |
 | `lib/data/` | drift database (diaries, drafts, settings) and `Store` |
 | `lib/domain/` | Diary content (Quill Delta), search and filters, calendar grid, font list |
-| `lib/services/` | Sign-in, backend calls, daily check, cloud sync, export/import and encryption, fonts, images, videos, feedback |
+| `lib/services/` | Sign-in, backend calls, daily check, cloud sync, export/import and encryption, fonts, images, videos, feedback, cache clean-up |
 | `lib/ui/` | Top bar and tabs, calendar, filters, search, diary screens (new / view / edit), settings, forced-update screen |
 | `android/.../VideoChannel.kt` | The app's Android video code: system gallery picker, trimming and scaling, single frames |
 | `test/`, `integration_test/` | Unit and screen-flow tests; video integration tests |

@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/log.dart';
 import '../../data/store.dart';
 import '../../services/auth_service.dart';
+import '../../services/cache_leftovers.dart';
 import '../../services/drive_store.dart';
 import '../../services/export_service.dart';
 import '../../state/providers.dart';
@@ -17,7 +18,7 @@ import '../widgets/common.dart';
 /// A fresh scratch folder for this run. Only one run at a time (ExportService.begin), so whatever
 /// an earlier run left behind (the app closed mid-way) can go.
 Future<Directory> _tmp() async {
-  final parent = Directory('${(await getTemporaryDirectory()).path}/amd_transfer');
+  final parent = Directory('${(await getTemporaryDirectory()).path}/${CacheLeftovers.transferFolder}');
   if (await parent.exists()) await parent.delete(recursive: true);
   return Directory('${parent.path}/${Store.newId()}');
 }
@@ -53,13 +54,27 @@ Future<void> importFlow(BuildContext context, WidgetRef ref) async {
   if (!await ensureSignedIn(context, ref, _signInFirst) || !context.mounted) return;
   final picked = await FilePicker.pickFiles(type: FileType.any);
   final path = picked.isEmpty ? null : picked.single.path;
-  if (path == null || !context.mounted) return;
+  if (path == null) return;
+  try {
+    if (context.mounted) await _importPicked(context, ref, File(path));
+  } finally {
+    // What was picked is the picker's copy in the cache folder (cache_leftovers.dart), and a transfer
+    // package isn't encrypted: the copy goes however the import ended. The user's own file stays.
+    await const CacheLeftovers().removePicked(path);
+  }
+}
+
+Future<void> _importPicked(BuildContext context, WidgetRef ref, File file) async {
   final service = ref.read(exportServiceProvider);
   if (!_begin(context, service, '正在讀取匯出檔')) return;
   Directory? tmp;
   try {
     tmp = await _tmp();
-    final opened = await service.open(File(path), tmp);
+    final opened = await service.open(file, tmp);
+    // Everything the import needs is in the scratch folder now. The copy goes before the diaries
+    // are brought in, not only at the end: with it, the phone would hold the file's images and
+    // videos three times over (the copy, the scratch folder, the diaries).
+    await const CacheLeftovers().removePicked(file.path);
     final conflicts = await service.conflicts(opened.data);
     var choice = ImportConflict.keepPhone;
     if (conflicts.isNotEmpty && context.mounted) {

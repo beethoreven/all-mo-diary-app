@@ -212,7 +212,7 @@ void main() {
     expect((result.added, result.images, result.videos), (1, 2, 1));
     expect((await b.store.diaryOn(day))!.title, '搬家');
     expect(await b.store.videoFile(ref.id).readAsBytes(), List.generate(5000, (i) => i % 251));
-    expect(pkg.existsSync(), isTrue, reason: 'the picked file is the user\'s and stays');
+    expect(pkg.existsSync(), isTrue, reason: 'open() leaves the file alone: the import page removes a picker\'s copy');
 
     final notOurs = zipOf('photos.zip', {'a.jpg': [1, 2]});
     await expectLater(b.export.open(notOurs, Directory('${b.dir.path}/tmp2')),

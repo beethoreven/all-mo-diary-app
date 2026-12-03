@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 
 import '../data/store.dart';
 import '../domain/diary.dart';
+import 'cache_leftovers.dart';
 
 /// Adding a picture to a diary.
 ///
@@ -14,11 +15,14 @@ import '../domain/diary.dart';
 ///   if that is wider than the screen, width = screen width instead. The stored file *is* the
 ///   shrunk one; zooming in later shows that same file.
 /// - Turned upright by its orientation tag first, then saved as JPEG without EXIF (no location).
+/// - The picker's copy of the original doesn't stay in the cache folder (cache_leftovers.dart).
 class ImageService {
-  ImageService(this.store, {ImagePicker? picker}) : _picker = picker ?? ImagePicker();
+  ImageService(this.store, {ImagePicker? picker, this._leftovers = const CacheLeftovers()})
+      : _picker = picker ?? ImagePicker();
 
   final Store store;
   final ImagePicker _picker;
+  final CacheLeftovers _leftovers;
 
   static const quality = 85;
 
@@ -27,7 +31,12 @@ class ImageService {
   Future<ImageRef?> pick(ui.Size screen) async {
     final picked = await _picker.pickImage(source: ImageSource.gallery, requestFullMetadata: false);
     if (picked == null) return null;
-    return storeShrunk(await picked.readAsBytes(), screen);
+    try {
+      return await storeShrunk(await picked.readAsBytes(), screen);
+    } finally {
+      // The full-size original, EXIF included, stored or not.
+      await _leftovers.removePicked(picked.path);
+    }
   }
 
   /// The pixel size to store a [width]×[height] (upright) picture at on a [screen]-sized display.
