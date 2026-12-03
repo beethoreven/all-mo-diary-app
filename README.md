@@ -40,6 +40,8 @@ App 只在三件事上用到後端：每天一次的檢查（強制更新門檻�
 
 匯入另外接受沒加密的「轉移包」：內容相同的 zip，在電腦上做出來，用來把其他 App 的日記搬進來。App 自己不會匯出這種檔案。
 
+一次可以選好幾個檔案，會一個接一個匯入。其中一個不能匯入（損壞、另一個帳號匯出的、不是匯出檔）時只略過那一個，其他照樣匯入，最後列出哪些沒匯入與原因。同一天手機上已有另一篇日記時，每個檔案各問一次。
+
 ### 選進來的檔案不留副本
 
 Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本；App 啟動時也會清掉之前留下的，包含匯入或匯出到一半被關掉留下的暫存檔。只刪暫存區裡的東西，使用者自己的檔案不動。
@@ -181,6 +183,8 @@ The app uses the backend for three things only: a once-a-day check (forced-updat
 Export packs every diary, image and video into one file in the user's Drive, encrypted with AES-256-GCM in 1 MiB segments: replacing, reordering or cutting off any segment makes it undecryptable. The key lives in the app's hidden Drive area, out of our reach, so only the same Google account can import the file. The file name carries no personal information.
 
 Import also takes a "transfer package": a zip with the same contents, not encrypted, made on a computer to bring diaries from another app. The app itself never exports one.
+
+Several files can be picked at once and are imported one after another. A file that can't be imported (damaged, exported by another account, not an export) is left out on its own while the others still come in, and the end lists what was left out and why. When the phone already has another diary on the same day, each file is asked about separately.
 
 ### Picked Files Leave No Copy
 

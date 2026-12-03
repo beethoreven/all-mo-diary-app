@@ -178,6 +178,100 @@ void main() {
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('帳號'))));
   });
 
+  group('several files at once', () {
+    File package(String name, Map<String, Object?> diary) {
+      final bytes = utf8.encode(jsonEncode({
+        'format_version': 2,
+        'user_name': null,
+        'diaries': [diary],
+      }));
+      final archive = Archive()..addFile(ArchiveFile('data.json', bytes.length, bytes));
+      return File('${b.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    Map<String, Object?> diary(String id, Day on, String title) =>
+        {'id': id, 'day': '$on', 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2};
+
+    var folders = 0;
+    Future<Directory> scratch() async => Directory('${b.dir.path}/scratch/${folders++}');
+    String reason(Object e) => e is ExportProblem ? e.message : '$e';
+
+    setUp(() => folders = 0);
+
+    test('every file is imported, one after another', () async {
+      final files = [
+        package('1.zip', diary('d1', day, '一')),
+        package('2.zip', diary('d2', day.addDays(1), '二')),
+        package('3.zip', diary('d3', day.addDays(2), '三')),
+      ];
+      final read = <String>[], order = <int>[];
+      final result = await b.export.importAll(
+        files,
+        scratch: scratch,
+        reason: reason,
+        onFile: order.add,
+        afterRead: (f) async => read.add(f.path),
+        onConflict: (_, _) async => fail('no day has another diary'),
+      );
+      expect((result.files, result.added), (3, 3));
+      expect(result.skipped, isEmpty);
+      expect(order, [0, 1, 2]);
+      expect(read, [for (final f in files) f.path]);
+      expect([for (var i = 0; i < 3; i++) (await b.store.diaryOn(day.addDays(i)))!.title], ['一', '二', '三']);
+      expect(Directory('${b.dir.path}/scratch').listSync(), isEmpty, reason: 'no file stays taken apart');
+    });
+
+    test('a file that can\'t be imported is left out with its reason; the others still come in', () async {
+      final broken = File('${b.dir.path}/broken.zip')..writeAsStringSync('not an export');
+      final files = [
+        package('1.zip', diary('d1', day, '一')),
+        broken,
+        package('3.zip', diary('d3', day.addDays(2), '三')),
+      ];
+      final read = <String>[];
+      final result = await b.export.importAll(
+        files,
+        scratch: scratch,
+        reason: reason,
+        afterRead: (f) async => read.add(f.path),
+        onConflict: (_, _) async => fail('no day has another diary'),
+      );
+      expect((result.files, result.added), (2, 2));
+      expect([for (final s in result.skipped) (s.name, s.reason)], [('broken.zip', '這不是全心日記的匯出檔')]);
+      expect(read, [for (final f in files) f.path], reason: 'a refused file is handed back too, so its copy can go');
+      expect((await b.store.diaryOn(day))!.title, '一');
+      expect((await b.store.diaryOn(day.addDays(2)))!.title, '三');
+    });
+
+    test('each file with a day that already has another diary is asked about on its own', () async {
+      await b.store.save(DiaryInput(day: day, title: '手機上的一', body: DiaryBody.empty));
+      await b.store.save(DiaryInput(day: day.addDays(1), title: '手機上的二', body: DiaryBody.empty));
+      await b.store.save(DiaryInput(day: day.addDays(2), title: '手機上的三', body: DiaryBody.empty));
+      final files = [
+        package('1.zip', diary('d1', day, '匯入的一')),
+        package('2.zip', diary('d2', day.addDays(1), '匯入的二')),
+        package('3.zip', diary('d3', day.addDays(2), '匯入的三')),
+        package('4.zip', diary('d4', day.addDays(3), '匯入的四')),
+      ];
+      final asked = <String>[];
+      final answers = [ImportConflict.useImported, null, ImportConflict.keepPhone];
+      final result = await b.export.importAll(
+        files,
+        scratch: scratch,
+        reason: reason,
+        onConflict: (f, days) async {
+          asked.add('${f.path.split('/').last}: ${days.join(' ')}');
+          return answers[asked.length - 1];
+        },
+      );
+      expect(asked, ['1.zip: $day', '2.zip: ${day.addDays(1)}', '3.zip: ${day.addDays(2)}']);
+      expect((result.files, result.added, result.replaced, result.kept), (3, 1, 1, 1));
+      expect([for (final s in result.skipped) (s.name, s.reason)], [('2.zip', ImportSkipped.declined)]);
+      expect([for (var i = 0; i < 4; i++) (await b.store.diaryOn(day.addDays(i)))!.title],
+          ['匯入的一', '手機上的二', '手機上的三', '匯入的四']);
+    });
+  });
+
   test('a transfer package (the export zip, not encrypted) imports; other zips are refused', () async {
     File zipOf(String name, Map<String, List<int>> entries) {
       final archive = Archive();

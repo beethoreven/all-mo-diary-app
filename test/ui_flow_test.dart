@@ -397,6 +397,31 @@ void main() {
     await importFile(photos, '這不是全心日記的匯出檔');
     expect(photos.existsSync(), isFalse, reason: 'a refused file\'s copy doesn\'t stay either');
     expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+
+    // Several files picked at once: the one that can't be imported is named with its reason, the
+    // others come in, and no copy stays.
+    Map<String, List<int>> diaryOn(String day, String title) => {
+          'data.json': utf8.encode(jsonEncode({
+            'format_version': 2,
+            'user_name': null,
+            'diaries': [
+              {'id': 'd-$day', 'day': day, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+            ],
+          })),
+        };
+    final batch = [
+      copyOf('first.zip', diaryOn('2026-11-12', '第一包')),
+      copyOf('holiday.zip', {'a.jpg': [1, 2]}),
+      copyOf('third.zip', diaryOn('2026-11-13', '第三包')),
+    ];
+    picker.all = [for (final f in batch) f.path];
+    await importFile(batch.last, '匯入了 2 個檔案：新增 2 篇');
+    expect(find.textContaining('holiday.zip：這不是全心日記的匯出檔'), findsOneWidget);
+    await tester.tap(find.text('好'));
+    await settle(tester);
+    expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 12))))!.title, '第一包');
+    expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 13))))!.title, '第三包');
+    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
   });
 
   group('changing month', () {
@@ -810,6 +835,9 @@ class _CacheFolder extends PathProviderPlatform {
 class _FilePicker extends FilePickerPlatform {
   String? next;
 
+  /// Several files picked at once; when set, it is what the picker hands over.
+  List<String>? all;
+
   @override
   Future<List<PlatformFile>> pickFiles({
     String? dialogTitle,
@@ -823,7 +851,7 @@ class _FilePicker extends FilePickerPlatform {
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
-  }) async => [if (next != null) _PickedFile(next!)];
+  }) async => [for (final path in all ?? [?next]) _PickedFile(path)];
 }
 
 final class _PickedFile extends PlatformFile {

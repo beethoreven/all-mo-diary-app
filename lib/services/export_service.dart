@@ -41,6 +41,33 @@ class ImportResult {
 /// How to handle days that already have a diary on the phone.
 enum ImportConflict { keepPhone, useImported }
 
+/// A file of [ExportService.importAll] that was left out, and why (a sentence for the user).
+class ImportSkipped {
+  const ImportSkipped(this.name, this.reason);
+
+  /// The reason when the user answered the question about days that already have a diary by
+  /// leaving the file out.
+  static const declined = '你選擇不匯入這個檔案';
+
+  final String name;
+  final String reason;
+}
+
+/// What [ExportService.importAll] did with the files it was given.
+class ImportAllResult {
+  const ImportAllResult(
+      {required this.files, required this.added, required this.replaced, required this.kept, required this.skipped});
+
+  /// Files that were imported.
+  final int files;
+
+  /// Diaries, over all the imported files (see [ImportResult]).
+  final int added;
+  final int replaced;
+  final int kept;
+  final List<ImportSkipped> skipped;
+}
+
 /// Export and import:
 ///
 /// - One file holds every diary on the phone, the user name, the images and the videos, **encrypted as a whole**
@@ -231,6 +258,69 @@ class ExportService {
     // An export's version is checked from its header, before decrypting; a package has only this one.
     if ((data['format_version']! as int) > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
     return (data: data, images: imagesDir, videos: videosDir);
+  }
+
+  /// Imports [files] one after another. A file that can't be imported is left out with its reason
+  /// and the next one goes on: one bad file doesn't cost the others.
+  ///
+  /// - [scratch] gives a fresh folder for one file; it is removed before the next file is read, so
+  ///   the phone never holds more than one file taken apart.
+  /// - [afterRead] runs once a file has been read or refused, before its diaries are brought in:
+  ///   the caller removes the picker's copy of it there (cache_leftovers.dart).
+  /// - [onConflict] is asked for each file with days where the phone already has another diary;
+  ///   null leaves that file out.
+  /// - [reason] turns what went wrong into the sentence kept in [ImportAllResult.skipped].
+  /// - [onFile] is told which file is next (0-based), for a progress line.
+  Future<ImportAllResult> importAll(
+    List<File> files, {
+    required Future<Directory> Function() scratch,
+    required Future<ImportConflict?> Function(File file, List<Day> days) onConflict,
+    required String Function(Object error) reason,
+    Future<void> Function(File file)? afterRead,
+    void Function(int index)? onFile,
+  }) async {
+    var done = 0, added = 0, replaced = 0, kept = 0;
+    final skipped = <ImportSkipped>[];
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
+      onFile?.call(i);
+      Directory? tmp;
+      try {
+        final ({Map<String, Object?> data, Directory images, Directory videos}) opened;
+        try {
+          tmp = await scratch();
+          opened = await open(file, tmp);
+        } finally {
+          await afterRead?.call(file);
+        }
+        final days = await conflicts(opened.data);
+        var choice = ImportConflict.keepPhone;
+        if (days.isNotEmpty) {
+          final picked = await onConflict(file, days);
+          if (picked == null) {
+            skipped.add(ImportSkipped(p.basename(file.path), ImportSkipped.declined));
+            continue;
+          }
+          choice = picked;
+        }
+        final result = await apply(opened.data, opened.images, opened.videos, choice);
+        done++;
+        added += result.added;
+        replaced += result.replaced;
+        kept += result.kept;
+      } catch (e, st) {
+        AppLog.error('import.file_skipped', e, st);
+        skipped.add(ImportSkipped(p.basename(file.path), reason(e)));
+      } finally {
+        try {
+          if (tmp != null && await tmp.exists()) await tmp.delete(recursive: true);
+        } catch (e) {
+          AppLog.warn('transfer.tmp_cleanup_failed', {'type': e.runtimeType.toString()});
+        }
+      }
+    }
+    AppLog.info('import.all_done', {'files': done, 'skipped': skipped.length});
+    return ImportAllResult(files: done, added: added, replaced: replaced, kept: kept, skipped: skipped);
   }
 
   /// Days in [data] where the phone already has a different diary.

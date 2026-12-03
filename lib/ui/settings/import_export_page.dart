@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/log.dart';
@@ -50,63 +51,97 @@ const _signInFirst = '匯出與匯入需要先登入 Google 帳號（金鑰存�
 
 /// 從匯出檔匯入: from the 匯入/匯出 page and from the first-launch page. Progress shows through
 /// ExportService.step.
+///
+/// The picker lets several files be picked: they are imported one after another, a file that can't
+/// be imported is left out, and the end says which ones and why (ExportService.importAll).
 Future<void> importFlow(BuildContext context, WidgetRef ref) async {
   if (!await ensureSignedIn(context, ref, _signInFirst) || !context.mounted) return;
   final picked = await FilePicker.pickFiles(type: FileType.any);
-  final path = picked.isEmpty ? null : picked.single.path;
-  if (path == null) return;
+  final paths = [for (final f in picked) if (f.path != null) f.path!];
+  if (paths.isEmpty) return;
+  const leftovers = CacheLeftovers();
   try {
-    if (context.mounted) await _importPicked(context, ref, File(path));
+    if (context.mounted) await _importPicked(context, ref, [for (final path in paths) File(path)], leftovers);
   } finally {
-    // What was picked is the picker's copy in the cache folder (cache_leftovers.dart), and a transfer
-    // package isn't encrypted: the copy goes however the import ended. The user's own file stays.
-    await const CacheLeftovers().removePicked(path);
+    // What was picked are the picker's copies in the cache folder (cache_leftovers.dart), and a
+    // transfer package isn't encrypted: they go however the import ended, the ones it never got to
+    // included. The user's own files stay.
+    for (final path in paths) {
+      await leftovers.removePicked(path);
+    }
   }
 }
 
-Future<void> _importPicked(BuildContext context, WidgetRef ref, File file) async {
+Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files, CacheLeftovers leftovers) async {
   final service = ref.read(exportServiceProvider);
   if (!_begin(context, service, '正在讀取匯出檔')) return;
-  Directory? tmp;
+  final many = files.length > 1;
   try {
-    tmp = await _tmp();
-    final opened = await service.open(file, tmp);
-    // Everything the import needs is in the scratch folder now. The copy goes before the diaries
-    // are brought in, not only at the end: with it, the phone would hold the file's images and
-    // videos three times over (the copy, the scratch folder, the diaries).
-    await const CacheLeftovers().removePicked(file.path);
-    final conflicts = await service.conflicts(opened.data);
-    var choice = ImportConflict.keepPhone;
-    if (conflicts.isNotEmpty && context.mounted) {
-      final picked = await showDialog<ImportConflict>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('有些日子手機上已經有日記'),
-          content: Text('${conflicts.length} 天手機上已經有另一篇日記（例如 ${conflicts.first.label}）。要怎麼處理？'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消匯入')),
-            TextButton(onPressed: () => Navigator.pop(ctx, ImportConflict.useImported), child: const Text('用匯入的取代')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, ImportConflict.keepPhone), child: const Text('保留手機上的')),
-          ],
-        ),
-      );
-      if (picked == null) return;
-      choice = picked;
-    }
+    final result = await service.importAll(
+      files,
+      scratch: _tmp,
+      reason: _message,
+      onFile: (i) => service.update(many ? '正在匯入第 ${i + 1}／${files.length} 個檔案' : '正在讀取匯出檔'),
+      // Everything the import needs is in the scratch folder by now. The copy goes before the
+      // diaries are brought in, not only at the end: with it, the phone would hold the file's
+      // images and videos three times over (the copy, the scratch folder, the diaries).
+      afterRead: (file) async {
+        await leftovers.removePicked(file.path);
+        if (!many) service.update('正在匯入');
+      },
+      onConflict: (file, days) async {
+        if (!context.mounted) return null;
+        return showDialog<ImportConflict>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('有些日子手機上已經有日記'),
+            content: Text('${many ? '${p.basename(file.path)}：\n' : ''}'
+                '${days.length} 天手機上已經有另一篇日記（例如 ${days.first.label}）。要怎麼處理？'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: Text(many ? '略過這個檔案' : '取消匯入')),
+              TextButton(onPressed: () => Navigator.pop(ctx, ImportConflict.useImported), child: const Text('用匯入的取代')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, ImportConflict.keepPhone), child: const Text('保留手機上的')),
+            ],
+          ),
+        );
+      },
+    );
+    if (result.files > 0) await ref.read(syncEngineProvider).syncNow();
     if (!context.mounted) return;
-    service.update('正在匯入');
-    final result = await service.apply(opened.data, opened.images, opened.videos, choice);
-    await ref.read(syncEngineProvider).syncNow();
-    if (context.mounted) {
-      toast(context, '匯入完成：新增 ${result.added} 篇'
-          '${result.replaced > 0 ? '、取代 ${result.replaced} 篇' : ''}${result.kept > 0 ? '、保留手機上的 ${result.kept} 篇' : ''}',
-          duration: const Duration(seconds: 4));
+    final diaries = '新增 ${result.added} 篇'
+        '${result.replaced > 0 ? '、取代 ${result.replaced} 篇' : ''}${result.kept > 0 ? '、保留手機上的 ${result.kept} 篇' : ''}';
+    if (!many) {
+      // One file: a line at the bottom, as before. Backing out of the question says nothing.
+      if (result.files == 1) {
+        toast(context, '匯入完成：$diaries', duration: const Duration(seconds: 4));
+      } else if (result.skipped.single.reason != ImportSkipped.declined) {
+        toast(context, result.skipped.single.reason, duration: const Duration(seconds: 5));
+      }
+      return;
     }
+    // The work is over: the page stops showing it as running while the summary is read.
+    service.end();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(result.skipped.isEmpty ? '匯入完成' : '匯入完成，有檔案沒有匯入'),
+        content: SingleChildScrollView(
+          child: Text([
+            '匯入了 ${result.files} 個檔案${result.files > 0 ? '：$diaries' : ''}。',
+            if (result.skipped.isNotEmpty) ...[
+              '',
+              '沒有匯入的 ${result.skipped.length} 個檔案：',
+              for (final s in result.skipped) '・${s.name}：${s.reason}',
+            ],
+          ].join('\n')),
+        ),
+        actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('好'))],
+      ),
+    );
   } catch (e, st) {
     AppLog.error('import.failed', e, st);
     if (context.mounted) toast(context, _message(e), duration: const Duration(seconds: 5));
   } finally {
-    await _removeTmp(tmp);
     service.end();
   }
 }
@@ -178,7 +213,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Text('匯入', style: t.titleSmall),
               const SizedBox(height: 6),
-              Text('選一個全心日記的匯出檔（.amd）。選檔畫面可以直接開雲端硬碟的「全心日記」資料夾。'
+              Text('選全心日記的匯出檔（.amd），可以一次選好幾個。選檔畫面可以直接開雲端硬碟的「全心日記」資料夾。'
                   '同一篇日記保留比較新的版本；手機上同一天已經有另一篇時，會問你要保留哪一篇。', style: t.bodyMedium),
               const SizedBox(height: 8),
               OutlinedButton.icon(onPressed: busy ? null : _import, icon: const Icon(Icons.download_rounded), label: const Text('匯入')),
