@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:allmodiary/core/time.dart';
+import 'package:archive/archive_io.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
@@ -175,5 +176,49 @@ void main() {
     cloud.files.removeWhere((_, f) => f.name.startsWith('amd_key_'));
     await expectLater(b.export.open(file, Directory('${b.dir.path}/tmp')),
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('帳號'))));
+  });
+
+  test('a transfer package (the export zip, not encrypted) imports; other zips are refused', () async {
+    File zipOf(String name, Map<String, List<int>> entries) {
+      final archive = Archive();
+      entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+      return File('${b.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    const ref = VideoRef(id: 'v-pkg', coverId: 'c-pkg', width: 10, height: 10, durationMs: 4000);
+    final body = jsonEncode([
+      {'insert': '搬過來的\n'},
+      {'insert': {DiaryBody.imageType: const ImageRef('i-pkg', 10, 10).encode()}},
+      {'insert': '\n'},
+      {'insert': {DiaryBody.videoType: ref.encode()}},
+      {'insert': '\n'},
+    ]);
+    Map<String, Object?> data(int version) => {
+          'format_version': version,
+          'user_name': null,
+          'diaries': [
+            {'id': 'd-pkg', 'day': '$day', 'title': '搬家', 'body': body, 'created_at': 1, 'updated_at': 2},
+          ],
+        };
+    final pkg = zipOf('pkg.zip', {
+      'data.json': utf8.encode(jsonEncode(data(2))),
+      'images/i-pkg.jpg': [1, 2, 3],
+      'images/c-pkg.jpg': [4, 5],
+      'videos/v-pkg.mp4': List.generate(5000, (i) => i % 251),
+    });
+
+    final opened = await b.export.open(pkg, Directory('${b.dir.path}/tmp'));
+    final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+    expect((result.added, result.images, result.videos), (1, 2, 1));
+    expect((await b.store.diaryOn(day))!.title, '搬家');
+    expect(await b.store.videoFile(ref.id).readAsBytes(), List.generate(5000, (i) => i % 251));
+    expect(pkg.existsSync(), isTrue, reason: 'the picked file is the user\'s and stays');
+
+    final notOurs = zipOf('photos.zip', {'a.jpg': [1, 2]});
+    await expectLater(b.export.open(notOurs, Directory('${b.dir.path}/tmp2')),
+        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('不是'))));
+    final newer = zipOf('newer.zip', {'data.json': utf8.encode(jsonEncode(data(3)))});
+    await expectLater(b.export.open(newer, Directory('${b.dir.path}/tmp3')),
+        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('更新'))));
   });
 }

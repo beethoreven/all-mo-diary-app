@@ -49,6 +49,8 @@ enum ImportConflict { keepPhone, useImported }
 ///   import the file.
 /// - The file name has no personal information (a leaked file wouldn't reveal a name).
 /// - The file inside is a zip: `data.json` + `images/<id>.jpg` + `videos/<id>.mp4`.
+/// - Import also takes that zip unencrypted (a transfer package, see [ExportService.open]), for diaries
+///   brought from another app.
 class ExportService {
   ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud});
 
@@ -153,20 +155,45 @@ class ExportService {
     return name;
   }
 
+  /// Whether [file] starts like a zip: a transfer package (see [open]).
+  static Future<bool> _isZip(File file) async {
+    final raf = await file.open();
+    try {
+      final head = await raf.read(4);
+      return head.length == 4 && head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04;
+    } finally {
+      await raf.close();
+    }
+  }
+
   /// Reads an export file. Returns the parsed data and the folders holding its images and videos.
+  ///
+  /// Also takes a **transfer package**: the same zip an export holds, not encrypted. Made on a computer
+  /// to bring diaries from another app (it can't encrypt: the key is only in the user's Drive). Nothing
+  /// exports one, so an export never leaves the phone readable.
   Future<({Map<String, Object?> data, Directory images, Directory videos})> open(File file, Directory tmpDir) async {
     final parsed = await AmdCrypto.readHeader(file);
-    if (parsed == null) throw const ExportProblem('這不是全心日記的匯出檔');
-    final (header, _) = parsed;
-    if (header.formatVersion > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
-    final key = await ExportKeys(cloud(interactive: true)).find(header.keyId);
-    if (key == null) throw const ExportProblem('這個檔案是用另一個 Google 帳號匯出的，請改用匯出時的帳號登入');
-    await tmpDir.create(recursive: true);
-    final zipFile = File(p.join(tmpDir.path, 'import.zip'));
-    try {
-      await AmdCrypto.decryptFile(amd: file, out: zipFile, key: key.bytes);
-    } on AmdCorrupted {
-      throw const ExportProblem('檔案損壞或被修改過，無法匯入');
+    final File zipFile;
+    final bool decrypted;
+    if (parsed == null) {
+      if (!await _isZip(file)) throw const ExportProblem('這不是全心日記的匯出檔');
+      // Read in place; the picked file is the user's and stays.
+      zipFile = file;
+      decrypted = false;
+      await tmpDir.create(recursive: true);
+    } else {
+      final (header, _) = parsed;
+      if (header.formatVersion > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
+      final key = await ExportKeys(cloud(interactive: true)).find(header.keyId);
+      if (key == null) throw const ExportProblem('這個檔案是用另一個 Google 帳號匯出的，請改用匯出時的帳號登入');
+      await tmpDir.create(recursive: true);
+      zipFile = File(p.join(tmpDir.path, 'import.zip'));
+      decrypted = true;
+      try {
+        await AmdCrypto.decryptFile(amd: file, out: zipFile, key: key.bytes);
+      } on AmdCorrupted {
+        throw const ExportProblem('檔案損壞或被修改過，無法匯入');
+      }
     }
     final imagesDir = Directory(p.join(tmpDir.path, 'images'));
     final videosDir = Directory(p.join(tmpDir.path, 'videos'));
@@ -195,10 +222,13 @@ class ExportService {
     } finally {
       await input.close();
     }
-    await zipFile.delete();
+    if (decrypted) await zipFile.delete();
+    if (!decrypted && data == null) throw const ExportProblem('這不是全心日記的匯出檔');
     if (data == null || data['format_version'] is! int || data['diaries'] is! List) {
       throw const ExportProblem('檔案內容不完整，無法匯入');
     }
+    // An export's version is checked from its header, before decrypting; a package has only this one.
+    if ((data['format_version']! as int) > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
     return (data: data, images: imagesDir, videos: videosDir);
   }
 
