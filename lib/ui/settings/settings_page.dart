@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -167,6 +169,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() => sync.setMediaOn(v),
             working: v ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App'),
       ),
+      if (mediaOn)
+        SwitchListTile(
+          title: const Text('只在 Wi‑Fi 上傳圖片與影片'),
+          subtitle: const Text('用行動網路時先留在手機上，接上 Wi‑Fi 後再上傳。日記的文字不受影響'),
+          isThreeLine: true,
+          value: raw[SyncKeys.mediaWifiOnly] == '1',
+          onChanged: (v) async {
+            await ref.read(storeProvider).setSetting(SyncKeys.mediaWifiOnly, v ? '1' : null);
+            // Turned off: what was waiting for Wi‑Fi can go now.
+            if (!v) unawaited(sync.syncNow());
+          },
+        ),
       if (mediaOn && !diariesOn)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -183,7 +197,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ? null
                   : () async {
                       await sync.syncNow(interactive: true);
-                      if (context.mounted) toast(context, sync.state == SyncState.ok ? '同步完成' : (sync.lastError ?? '同步沒有成功'));
+                      if (!context.mounted) return;
+                      toast(
+                          context,
+                          sync.state != SyncState.ok
+                              ? (sync.lastError ?? '同步沒有成功')
+                              : sync.heldForWifi > 0
+                                  ? '同步完成；${sync.heldForWifi} 個圖片或影片等接上 Wi‑Fi 再上傳'
+                                  : '同步完成');
                     },
               icon: const Icon(Icons.sync_rounded),
               label: const Text('現在同步'),

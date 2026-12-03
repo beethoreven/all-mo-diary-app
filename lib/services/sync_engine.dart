@@ -21,6 +21,9 @@ abstract final class SyncKeys {
   /// 「圖片與影片存到雲端」: '1' when on.
   static const media = 'sync_media';
 
+  /// 「只在 Wi‑Fi 上傳圖片與影片」: '1' when on. Off unless the user turns it on.
+  static const mediaWifiOnly = 'sync_media_wifi_only';
+
   /// The Google account (sub) the cloud data belongs to.
   static const account = 'sync_account';
   static const lastOk = 'sync_last_ok';
@@ -57,8 +60,23 @@ class SyncProblem implements Exception {
 /// back; nothing on the phone is deleted unless the cloud step it depends on verifiably succeeded.
 /// Two phones editing the same diary at once isn't handled yet: the newer change wins.
 class SyncEngine extends ChangeNotifier {
-  SyncEngine({required this.store, required this.auth, required CloudStore Function({required bool interactive}) cloud})
-      : _cloud = cloud; // ignore: prefer_initializing_formals
+  SyncEngine({
+    required this.store,
+    required this.auth,
+    required CloudStore Function({required bool interactive}) cloud,
+    Future<bool> Function()? onWifi,
+  })  : _cloud = cloud, // ignore: prefer_initializing_formals
+        _onWifi = onWifi ?? _always;
+
+  static Future<bool> _always() async => true;
+
+  /// Whether the phone is on Wi‑Fi now (network.dart). Only asked when
+  /// 「只在 Wi‑Fi 上傳圖片與影片」 is on and there is something to upload.
+  final Future<bool> Function() _onWifi;
+
+  /// Images and videos the last pass left on the phone because 「只在 Wi‑Fi 上傳圖片與影片」 is on
+  /// and the phone wasn't on Wi‑Fi. They go up with a pass made on Wi‑Fi.
+  int heldForWifi = 0;
 
   final Store store;
   final AuthService auth;
@@ -451,9 +469,15 @@ class SyncEngine extends ChangeNotifier {
     // Uploads last, images several at a time: an image is a few hundred KB, so one after another
     // most of the time goes to waiting for Drive's answers, not to sending. A video goes alone: it
     // is large, and each one in flight holds a piece of it in memory (DriveStore.uploadChunkSize).
+    // Only uploads are held back for Wi‑Fi. Everything above went ahead, and so do downloads: they
+    // are what the user is looking at.
+    final waiting = toUpload.values.fold(0, (n, rows) => n + rows.length);
+    final hold = waiting > 0 && await _on(SyncKeys.mediaWifiOnly) && !await _onWifi();
+    heldForWifi = hold ? waiting : 0;
+    if (hold) AppLog.info('sync.media_held_for_wifi', {'n': waiting});
     for (final kind in MediaKind.values) {
       final rows = toUpload[kind]!;
-      if (rows.isEmpty) continue;
+      if (rows.isEmpty || hold) continue;
       final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
       await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
         if (await _upload(cloud, folder, row)) uploaded[kind] = uploaded[kind]! + 1;

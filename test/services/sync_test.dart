@@ -42,7 +42,8 @@ class _Phone {
       ..values['auth_user'] = jsonEncode({'sub': sub, 'email': '$sub@example.com', 'name': null, 'photo': null});
     final auth = AuthService(storage);
     await auth.init();
-    return _Phone._(store, SyncEngine(store: store, auth: auth, cloud: ({required interactive}) => cloud), dir);
+    return _Phone._(
+        store, SyncEngine(store: store, auth: auth, cloud: ({required interactive}) => cloud, onWifi: () async => onWifi), dir);
   }
 
   Future<void> dispose() async {
@@ -50,6 +51,9 @@ class _Phone {
     dir.deleteSync(recursive: true);
   }
 }
+
+/// Whether the phones in these tests are on Wi‑Fi.
+var onWifi = true;
 
 String bodyWithImage(String id) =>
     jsonEncode([
@@ -66,6 +70,7 @@ void main() {
 
   setUp(() async {
     GoogleSignInPlatform.instance = FakeGoogle();
+    onWifi = true;
     cloud = FakeCloud();
     a = await _Phone.create(cloud);
     b = await _Phone.create(cloud);
@@ -145,6 +150,31 @@ void main() {
     expect(await shown!.readAsBytes(), List.generate(2000, (i) => i % 251));
   });
 
+  test('with「只在 Wi‑Fi 上傳圖片與影片」on, images stay on the phone on mobile data and go up on Wi‑Fi', () async {
+    final id = await addImage(a);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    onWifi = false;
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1), reason: 'off unless turned on');
+
+    final later = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(later)));
+    await a.store.setSetting(SyncKeys.mediaWifiOnly, '1');
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(a.sync.heldForWifi, 1);
+    expect(cloud.files.values.where((f) => f.name == '$later.jpg'), isEmpty);
+    expect(await a.store.imageFile(later).exists(), isTrue, reason: 'still on the phone');
+    expect(cloud.files.values.where((f) => f.name.startsWith('amd_diary_')), hasLength(2), reason: 'diaries still sync');
+
+    onWifi = true;
+    await a.sync.syncNow();
+    expect(a.sync.heldForWifi, 0);
+    expect(cloud.files.values.where((f) => f.name == '$later.jpg'), hasLength(1));
+    expect(await a.store.imageFile(later).exists(), isFalse);
+  });
+
   group('many images', () {
     Future<List<String>> tenImages() async {
       final ids = <String>[];
@@ -157,7 +187,14 @@ void main() {
 
     test('go up several at a time, and each is freed on the phone only once it is in the cloud', () async {
       final ids = await tenImages();
-      cloud.beforeUpload = (_) => Future<void>.delayed(const Duration(milliseconds: 5));
+      // The first uploads wait for each other: they only go on once as many are under way as may
+      // be at the same time.
+      final together = Completer<void>();
+      var arrived = 0;
+      cloud.beforeUpload = (_) {
+        if (++arrived == SyncEngine.imageUploadsAtOnce) together.complete();
+        return together.future.timeout(const Duration(seconds: 10));
+      };
       await a.sync.setDiariesOn(true);
       await a.sync.setMediaOn(true);
       expect(a.sync.state, SyncState.ok);

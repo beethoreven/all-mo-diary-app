@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import '../services/export_service.dart';
 import '../services/feedback_service.dart';
 import '../services/font_manager.dart';
 import '../services/image_service.dart';
+import '../services/network.dart';
 import '../services/sync_engine.dart';
 import '../services/video_service.dart';
 
@@ -77,13 +79,24 @@ final dailyCheckProvider = Provider<DailyCheckService>((ref) => DailyCheckServic
       appVersion: () => ref.read(appVersionProvider),
     ));
 
+/// Each time the phone gets onto Wi‑Fi. Its own provider so tests, which have no phone to ask,
+/// can put a stream of their own here.
+final wifiArrivedProvider = Provider<Stream<void>>((ref) => Network.wifiArrived);
+
 final syncEngineProvider = Provider<SyncEngine>((ref) {
   final auth = ref.watch(authServiceProvider);
   final engine = SyncEngine(
     store: ref.watch(storeProvider),
     auth: auth,
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
+    onWifi: Network.onWifi,
   );
+  // What was held back for Wi‑Fi goes up as soon as the phone is on it, not at the next pass
+  // something else happens to start.
+  final wifi = ref.watch(wifiArrivedProvider).listen((_) {
+    if (engine.heldForWifi > 0) unawaited(engine.syncNow());
+  }, onError: (_) {});
+  ref.onDispose(wifi.cancel);
   ref.onDispose(engine.dispose);
   return engine;
 });

@@ -53,6 +53,8 @@ dependencies:
   archive: 4.6.0
   # Picking an export file to import from the phone (the Drive picker isn't available to drive.file apps).
   file_picker: 13.3.3
+  # Whether the phone is on Wi-Fi, for 「只在 Wi‑Fi 上傳圖片與影片」.
+  connectivity_plus: 7.3.2
 
 dev_dependencies:
   flutter_test:

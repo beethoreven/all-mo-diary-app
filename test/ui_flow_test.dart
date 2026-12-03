@@ -90,6 +90,8 @@ void main() {
           diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = images.path),
           // No backend in UI tests: the daily check and feedback stay off the network.
           apiClientProvider.overrideWithValue(ApiClient(baseUrl: '')),
+          // No phone to ask about its network.
+          wifiArrivedProvider.overrideWithValue(const Stream<void>.empty()),
           ...overrides,
         ],
         child: const AllMoDiaryApp(),

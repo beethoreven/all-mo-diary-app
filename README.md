@@ -33,7 +33,7 @@ App 只在三件事上用到後端：每天一次的檢查（強制更新門檻�
 - 日記存在手機的資料庫（drift／SQLite）。
 - 雲端備份放在使用者自己的 Google 雲端硬碟：日記放在 App 專用、使用者看不到的區域（`drive.appdata`），圖片與影片放在看得到的「全心日記」資料夾，手機遺失時照片還看得到。雲端的權限只在使用者打開對應的開關時才要求。
 - 刪除會留下標記，另一支手機不會把刪掉的日記同步回來；任何手機上的資料，都要等它依賴的雲端步驟確定成功才刪。
-- 圖片一次上傳幾張、影片一次一支並分成大塊傳，時間不會大多花在等雲端回覆。匯入完成後，圖片與影片的上傳在背景進行，不讓匯入等它。
+- 圖片一次上傳幾張、影片一次一支並分成大塊傳，時間不會大多花在等雲端回覆。匯入完成後，圖片與影片的上傳在背景進行，不讓匯入等它。設定裡可以打開「只在 Wi‑Fi 上傳圖片與影片」（預設關）：用行動網路時先留在手機上，接上 Wi‑Fi 再上傳；日記的文字與下載不受影響。
 
 ### 匯出檔整份加密
 
@@ -178,7 +178,7 @@ The app uses the backend for three things only: a once-a-day check (forced-updat
 - Diaries live in a database on the phone (drift / SQLite).
 - Cloud backup goes to the user's own Google Drive: diaries in the app's hidden area (`drive.appdata`), images and videos in a visible "全心日記" folder so photos survive a lost phone. Drive permissions are requested only when the user turns the matching switch on.
 - Deleting leaves a marker so another phone can't sync a deleted diary back; nothing on a phone is deleted until the cloud step it depends on has verifiably succeeded.
-- Images upload a few at a time, and a video goes alone in large pieces, so the time isn't mostly spent waiting for Drive's answers. After an import, images and videos upload in the background; the import doesn't wait for them.
+- Images upload a few at a time, and a video goes alone in large pieces, so the time isn't mostly spent waiting for Drive's answers. After an import, images and videos upload in the background; the import doesn't wait for them. A setting, off by default, keeps image and video uploads for Wi‑Fi: on mobile data they stay on the phone and go up once it is on Wi‑Fi; diary text and downloads are not affected.
 
 ### The Export File Is Encrypted as a Whole
 
