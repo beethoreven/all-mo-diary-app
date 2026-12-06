@@ -4,12 +4,13 @@ publish_to: 'none'
 
 version: 1.2.1+15
 
-# Every version is pinned to the latest stable release (checked on pub.dev 2026-11-11).
-# Flutter is pinned to 3.47.9 (latest stable on 2026-11-11). When adding or upgrading a package,
-# try the newest release first; only step back when it really doesn't work, and write down why here.
+# Every version is pinned to the latest stable release (checked on pub.dev 2026-12-06).
+# Flutter is pinned to 3.50.2 (latest stable on 2026-12-06); .fvmrc names the same version.
+# When adding or upgrading a package, try the newest release first; only step back when it really
+# doesn't work, and write down why here.
 environment:
-  sdk: ^3.13.7
-  flutter: 3.47.9
+  sdk: ^3.14.2
+  flutter: 3.50.2
 
 dependencies:
   flutter:
@@ -32,6 +33,10 @@ dependencies:
   uuid: 4.6.0
   characters: 1.4.1
   # Terms and privacy policy are Markdown files under assets/texts/.
+  # flutter_markdown_plus (and flutter_quill) read the theme from package:flutter/material.dart, so the
+  # app keeps importing that library and marks each import `// ignore: deprecated_member_use`: with
+  # package:material_ui the app's theme is a different Theme and Markdown loses its styling. Switch to
+  # material_ui once both packages use it.
   flutter_markdown_plus: 1.0.12
   markdown: 7.3.1
   url_launcher: 6.3.3
@@ -42,17 +47,17 @@ dependencies:
   google_sign_in_platform_interface: 3.1.0
   http: 1.6.0
   # Google Drive (diary sync, images in the cloud, exports).
-  googleapis: 18.0.0
-  googleapis_auth: 2.3.7
+  googleapis: 19.0.0
+  googleapis_auth: 2.4.0
   # MD5 check after uploading an image (Drive reports md5Checksum), SHA-256 for font downloads.
   crypto: 3.0.8
   # Encrypted export: AES-256-GCM (lib/services/export_crypto.dart); the Flutter plugin uses the
   # platform's native implementation.
   cryptography: 2.9.0
   cryptography_flutter: 2.3.4
-  archive: 4.6.0
+  archive: 4.7.1
   # Picking an export file to import from the phone (the Drive picker isn't available to drive.file apps).
-  file_picker: 13.3.3
+  file_picker: 13.4.1
   # Whether the phone is on Wi-Fi, for 「只在 Wi‑Fi 上傳圖片與影片」.
   connectivity_plus: 7.3.2
 

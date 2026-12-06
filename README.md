@@ -88,7 +88,7 @@ Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App �
 
 ### 1. 準備工具
 
-- Flutter：版本釘在 `pubspec.yaml`（`environment.flutter`），請裝同一版。
+- Flutter：版本釘在 `pubspec.yaml`（`environment.flutter`），請裝同一版；`.fvmrc` 寫的是同一版，用 FVM 的話可以直接照它切換。
 - Android SDK 與一個 Android 模擬器（Android Studio 裝好就有）。
 - 影片的整合測試另外需要 `ffmpeg` 與 `adb`。
 
@@ -233,7 +233,7 @@ When the user taps "登入" (sign in), the app remembers the account and trades 
 
 ### 1. Tools
 
-- Flutter: the version is pinned in `pubspec.yaml` (`environment.flutter`); install the same one.
+- Flutter: the version is pinned in `pubspec.yaml` (`environment.flutter`); install the same one. `.fvmrc` names the same version for FVM.
 - The Android SDK and an Android emulator (they come with Android Studio).
 - The video integration tests also need `ffmpeg` and `adb`.
 

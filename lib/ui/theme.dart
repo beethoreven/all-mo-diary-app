@@ -1,3 +1,4 @@
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 /// Colours. The accent is goose yellow (鵝黃). Yellow is too light to be text on a light background,
