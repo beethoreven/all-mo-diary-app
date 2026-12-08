@@ -33,13 +33,25 @@ abstract final class CheckKeys {
 /// Where 「前往更新」 may go. The update link comes from the backend, so a compromised backend could
 /// otherwise send everyone to a download of its choosing; only our own release page and website pass.
 abstract final class UpdateLinks {
+  /// The website, whose home page has「下載最新版全心日記」. The bare all-mo-diary.github.io is a 404,
+  /// so the address carries the repo path.
+  static const website = 'https://all-mo-diary.github.io/all-mo-diary-web/';
+
   static bool allowed(String url) {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || uri.scheme != 'https' || uri.hasPort || uri.userInfo.isNotEmpty) return false;
+    if (uri.pathSegments.any((s) => s == '.' || s == '..')) return false;
     final host = uri.host.toLowerCase();
     if (host == 'all-mo-diary.github.io') return true;
-    return host == 'github.com' && uri.path.startsWith('/beethoreven/all-mo-diary-app/');
+    // Only the release pages and files: anyone can comment and attach files on the repo's issues.
+    final path = uri.path.toLowerCase();
+    const releases = '/beethoreven/all-mo-diary-app/releases';
+    return host == 'github.com' && (path == releases || path.startsWith('$releases/'));
   }
+
+  /// What「前往更新」actually opens, and what the page shows: the backend's link when it is ours,
+  /// otherwise the website.
+  static String target(String url) => allowed(url) ? url.trim() : website;
 }
 
 class ForceUpdate {

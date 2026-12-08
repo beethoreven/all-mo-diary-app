@@ -75,6 +75,8 @@ dev_dependencies:
   # A stand-in for the video player in widget tests.
   video_player_platform_interface: 6.9.0
   plugin_platform_interface: 2.1.8
+  # A stand-in for the browser in widget tests (the forced-update link).
+  url_launcher_platform_interface: 2.3.2
 
 flutter:
   uses-material-design: true

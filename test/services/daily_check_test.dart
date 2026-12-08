@@ -129,6 +129,8 @@ void main() {
       'http://all-mo-diary.github.io/',
       'https://github.com/someone-else/all-mo-diary-app/releases',
       'https://github.com/beethoreven/all-mo-diary-app-evil/releases',
+      'https://github.com/beethoreven/all-mo-diary-app/issues/1',
+      'https://github.com/beethoreven/all-mo-diary-app/releases/../issues/1',
       'https://github.com.evil.example/beethoreven/all-mo-diary-app/',
       'https://all-mo-diary.github.io.evil.example/',
       'https://user@all-mo-diary.github.io/',
@@ -138,6 +140,9 @@ void main() {
       'not a url',
     ]) {
       expect(UpdateLinks.allowed(bad), isFalse, reason: bad);
+      expect(UpdateLinks.target(bad), UpdateLinks.website, reason: bad);
     }
+    expect(UpdateLinks.target(' https://github.com/beethoreven/all-mo-diary-app/releases/latest '),
+        'https://github.com/beethoreven/all-mo-diary-app/releases/latest');
   });
 }

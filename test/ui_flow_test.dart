@@ -33,6 +33,8 @@ import 'package:image_picker/image_picker.dart' show XFile;
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:url_launcher_platform_interface/link.dart';
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import 'fake_video_player.dart';
@@ -64,8 +66,9 @@ void main() {
     bool signedIn = false,
     List<Override> overrides = const [],
     Map<String, String> settings = const {},
+    Size size = const Size(1080, 2400),
   }) async {
-    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     final store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
@@ -120,20 +123,79 @@ void main() {
     }
   });
 
-  appTest('a forced update still lets you export, and refuses an update link that is not ours', (tester) async {
-    await pumpApp(tester, overrides: [appVersionProvider.overrideWithValue('1.0.0')], settings: {
-      CheckKeys.forceMin: '9.0.0',
-      CheckKeys.forceUrl: 'https://example.com/all-mo-diary.apk',
+  group('forced update', () {
+    const release = 'https://github.com/beethoreven/all-mo-diary-app/releases/latest';
+    late _FakeLauncher launcher;
+
+    setUp(() => UrlLauncherPlatform.instance = launcher = _FakeLauncher());
+
+    Future<void> blocked(WidgetTester tester, String url, {String reason = '', Size? size}) async {
+      await pumpApp(tester, overrides: [appVersionProvider.overrideWithValue('1.0.0')], size: size ?? const Size(1080, 2400), settings: {
+        CheckKeys.forceMin: '9.0.0',
+        CheckKeys.forceUrl: url,
+        CheckKeys.forceReason: reason,
+      });
+      expect(find.text('請更新全心日記'), findsOneWidget);
+    }
+
+    appTest('still lets you export', (tester) async {
+      await blocked(tester, release);
+      await tester.tap(find.text('匯出日記'));
+      await settle(tester);
+      expect(find.text('匯入／匯出'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, '匯出'), findsOneWidget);
     });
-    expect(find.text('請更新全心日記'), findsOneWidget);
-    await tester.tap(find.text('前往更新'));
-    await tester.pump();
-    expect(find.textContaining('更新網址不對'), findsOneWidget);
-    await settle(tester);
-    await tester.tap(find.text('匯出日記'));
-    await settle(tester);
-    expect(find.text('匯入／匯出'), findsOneWidget);
-    expect(find.widgetWithText(FilledButton, '匯出'), findsOneWidget);
+
+    appTest('our release link opens from the button and from the address, and can be copied', (tester) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text'] as String);
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      await blocked(tester, release);
+      await tester.tap(find.text('前往更新'));
+      await tester.pump();
+      await tester.tap(find.text(release));
+      await tester.pump();
+      expect(launcher.opened, [release, release]);
+      await tester.tap(find.byTooltip('複製更新網址'));
+      await tester.pump();
+      expect(copied, [release]);
+      expect(find.text('已複製更新網址'), findsOneWidget);
+      await settle(tester);
+    });
+
+    appTest('a link that is not ours is neither shown nor opened: the website is', (tester) async {
+      await blocked(tester, 'https://example.com/all-mo-diary.apk');
+      expect(find.textContaining('example.com'), findsNothing);
+      expect(find.text(UpdateLinks.website), findsOneWidget);
+      await tester.tap(find.text('前往更新'));
+      await tester.pump();
+      expect(launcher.opened, [UpdateLinks.website]);
+      expect(find.textContaining('更新網址不對'), findsOneWidget);
+      await settle(tester);
+    });
+
+    appTest('no link set: the website', (tester) async {
+      await blocked(tester, '');
+      await tester.tap(find.text(UpdateLinks.website));
+      await tester.pump();
+      expect(launcher.opened, [UpdateLinks.website]);
+      expect(find.textContaining('更新網址不對'), findsNothing);
+    });
+
+    appTest('the smallest screen at a large text size: no overflow, every button reachable', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.15;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await blocked(tester, release,
+          reason: '這是一段比較長的更新原因，用來確認小螢幕放大字級時版面不會超出畫面。', size: const Size(960, 1920));
+      expect(tester.takeException(), isNull);
+      for (final f in [find.text('前往更新'), find.byTooltip('複製更新網址'), find.text('重新檢查'), find.text('匯出日記')]) {
+        await tester.scrollUntilVisible(f, 50, scrollable: find.byType(Scrollable).first);
+        expect(f.hitTestable(), findsOneWidget);
+      }
+    });
   });
 
   appTest('tap an empty day → write → save → view; the calendar shows 日記', (tester) async {
@@ -924,4 +986,17 @@ class _NoGooglePlatform extends GoogleSignInPlatform with MockPlatformInterfaceM
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
+}
+
+class _FakeLauncher extends UrlLauncherPlatform with MockPlatformInterfaceMixin {
+  final opened = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    opened.add(url);
+    return true;
+  }
 }

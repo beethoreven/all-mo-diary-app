@@ -2,6 +2,7 @@ import 'dart:async';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/log.dart';
@@ -145,7 +146,7 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 /// ★ The minimum and the link come from the backend. So that a compromised backend can't lock people
 ///   out of their own diaries or send them to someone else's download, this page always offers the
 ///   export (it goes straight to the user's Drive, not through our backend), and the link only opens
-///   when it points at our own release page or website (UpdateLinks).
+///   when it points at our own release page or website (UpdateLinks); otherwise the website opens.
 class _ForceUpdatePage extends ConsumerStatefulWidget {
   const _ForceUpdatePage({required this.reason, required this.url});
 
@@ -172,12 +173,17 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
   }
 
   void _openUpdate() {
-    if (UpdateLinks.allowed(widget.url)) {
-      openLink(context, widget.url);
-    } else {
+    final url = widget.url;
+    if (url.isNotEmpty && !UpdateLinks.allowed(url)) {
       AppLog.warn('force_update.url_refused');
-      toast(context, '更新網址不對，請到全心日記的官網 all-mo-diary.github.io 下載', duration: const Duration(seconds: 5));
+      toast(context, '更新網址不對，改開全心日記的網站', duration: const Duration(seconds: 5));
     }
+    openLink(context, UpdateLinks.target(url));
+  }
+
+  Future<void> _copyUpdateLink() async {
+    await Clipboard.setData(ClipboardData(text: UpdateLinks.target(widget.url)));
+    if (mounted) toast(context, '已複製更新網址');
   }
 
   void _openExport() {
@@ -193,25 +199,52 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
       canPop: false,
       child: Scaffold(
         body: SafeArea(
-          child: Center(
-            child: ListView(shrinkWrap: true, padding: const EdgeInsets.all(24), children: [
-              const Icon(Icons.system_update_rounded, size: 56),
-              const SizedBox(height: 12),
-              Text('請更新全心日記', style: t.titleLarge, textAlign: TextAlign.center),
-              const SizedBox(height: 12),
-              Text(widget.reason.isEmpty ? '這個版本已經不能使用，請更新到最新版。' : widget.reason,
-                  style: t.bodyMedium, textAlign: TextAlign.center),
-              const SizedBox(height: 8),
-              Text('手機上的日記不會受影響。', style: t.bodySmall, textAlign: TextAlign.center),
-              const SizedBox(height: 24),
-              if (widget.url.isNotEmpty)
+          // Scrolls so the smallest screen at a large text size still reaches every button; centred
+          // when everything fits.
+          child: LayoutBuilder(builder: (context, box) => SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: box.maxHeight - 48),
+              child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                const Icon(Icons.system_update_rounded, size: 56),
+                const SizedBox(height: 12),
+                Text('請更新全心日記', style: t.titleLarge, textAlign: TextAlign.center),
+                const SizedBox(height: 12),
+                // Selectable so it can be copied. A link inside it stays plain text: the reason is
+                // free text from the admin console and doesn't go through UpdateLinks.
+                SelectableText(widget.reason.isEmpty ? '這個版本已經不能使用，請更新到最新版。' : widget.reason,
+                    style: t.bodyMedium, textAlign: TextAlign.center),
+                const SizedBox(height: 8),
+                Text('手機上的日記不會受影響。', style: t.bodySmall, textAlign: TextAlign.center),
+                const SizedBox(height: 24),
                 FilledButton(onPressed: _openUpdate, child: const Text('前往更新')),
-              const SizedBox(height: 8),
-              OutlinedButton(onPressed: _checking ? null : _recheck, child: Text(_checking ? '檢查中…' : '重新檢查')),
-              const SizedBox(height: 8),
-              TextButton(onPressed: _openExport, child: const Text('匯出日記')),
-            ]),
-          ),
+                const SizedBox(height: 4),
+                // The address the button opens, to tap or copy (e.g. to download on a computer).
+                Row(children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: _openUpdate,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          UpdateLinks.target(widget.url),
+                          style: t.bodyMedium?.copyWith(
+                            color: Theme.of(context).colorScheme.primary,
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  IconButton(onPressed: _copyUpdateLink, tooltip: '複製更新網址', icon: const Icon(Icons.copy_rounded)),
+                ]),
+                const SizedBox(height: 8),
+                OutlinedButton(onPressed: _checking ? null : _recheck, child: Text(_checking ? '檢查中…' : '重新檢查')),
+                const SizedBox(height: 8),
+                TextButton(onPressed: _openExport, child: const Text('匯出日記')),
+              ]),
+            ),
+          )),
         ),
       ),
     );
