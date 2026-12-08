@@ -16,7 +16,5 @@ abstract final class Env {
     defaultValue: '759877918158-gp2co5qrmhataeu1rafvr3tl5odtkmc4.apps.googleusercontent.com',
   );
 
-  static bool get backendConfigured => apiBase.isNotEmpty;
-
   static bool get googleConfigured => webClientId.isNotEmpty;
 }

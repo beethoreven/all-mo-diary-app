@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
-import '../core/constants.dart';
 import '../core/log.dart';
 import '../domain/font_catalog.dart';
 
@@ -165,9 +164,6 @@ class FontManager extends ChangeNotifier {
       return null;
     }
   }
-
-  /// The built-in default family, for text that isn't in a downloaded font.
-  static const defaultFamily = EditorSpec.defaultFontFamily;
 }
 
 class _DigestSink implements Sink<Digest> {

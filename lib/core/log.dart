@@ -43,8 +43,6 @@ abstract final class AppLog {
     }
   }
 
-  static Directory? get directory => _dir;
-
   static void debug(String code, [Map<String, Object?> fields = const {}]) {
     if (kDebugMode) _log('debug', code, fields);
   }
@@ -151,16 +149,6 @@ abstract final class AppLog {
       }
     }
     return out;
-  }
-
-  static Future<int> sizeBytes() async {
-    final dir = _dir;
-    if (dir == null) return 0;
-    var total = 0;
-    await for (final e in dir.list()) {
-      if (e is File) total += await e.length();
-    }
-    return total;
   }
 
   static String _shortStack(StackTrace stack) =>

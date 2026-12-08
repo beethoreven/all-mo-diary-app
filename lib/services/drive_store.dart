@@ -29,8 +29,6 @@ class CloudError implements Exception {
   final String kind;
   final String message;
 
-  bool get isStorageFull => kind == 'storage_full';
-
   @override
   String toString() => message;
 }

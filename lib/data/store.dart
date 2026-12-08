@@ -95,9 +95,6 @@ class Store {
   Stream<List<Diary>> watchAll() =>
       (_alive()..orderBy([(t) => OrderingTerm.asc(t.day)])).watch().map((rows) => rows.map(_diary).toList());
 
-  Stream<Diary?> watchById(String id) =>
-      (_alive()..where((t) => t.id.equals(id))).watchSingleOrNull().map((r) => r == null ? null : _diary(r));
-
   Future<Diary?> byId(String id) async {
     final r = await (_alive()..where((t) => t.id.equals(id))).getSingleOrNull();
     return r == null ? null : _diary(r);
