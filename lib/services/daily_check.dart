@@ -26,6 +26,12 @@ abstract final class CheckKeys {
   static const announcement = 'announcement';
   static const announcementSeen = 'announcement_seen';
 
+  /// The newest released version, as last told by the server (kept when the server doesn't know).
+  static const latestVersion = 'latest_version';
+
+  /// The newest version the user was already told about on opening the app, so it is said once.
+  static const latestNotified = 'latest_notified';
+
   /// The font list as received: {"version": ..., "content": {"fonts": [...]}}.
   static const fonts = 'fonts_release';
 }
@@ -144,6 +150,11 @@ class DailyCheckService extends ChangeNotifier {
       } else {
         await store.setSetting(CheckKeys.forceMin, null);
       }
+      final latest = res['latest_version'];
+      // Not known (GitHub unreachable, just restarted): keep what was known.
+      if (latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest)) {
+        await store.setSetting(CheckKeys.latestVersion, latest);
+      }
       final announcement = (res['announcement'] as String? ?? '').trim();
       await store.setSetting(CheckKeys.announcement, announcement.isEmpty ? null : announcement);
       await store.setSetting(CheckKeys.lastOkDay, today);
@@ -156,7 +167,11 @@ class DailyCheckService extends ChangeNotifier {
       if (renewed is String && renewedExp is int) await auth.renewBackendToken(renewed, renewedExp);
       AppLog.info('check.ok', {'fonts_updated': fontsUpdated, 'force': res['force_update'] == true});
       notifyListeners();
-      final result = fontsUpdated ? '已更新字體清單' : '已是最新';
+      final newer = await newVersion();
+      final result = [
+        if (newer != null) '有新版本 $newer 可以下載' else 'App 已是最新版',
+        fontsUpdated ? '已更新字體清單' : '字體清單已是最新',
+      ].join('，');
       // Every check uses one of the day's checks; saying how many remain makes a repeated
       // 「已是最新」 visibly a new answer and warns before the last one is spent.
       return left is int ? '$result（今天還可以檢查 $left 次）' : result;
@@ -191,6 +206,23 @@ class DailyCheckService extends ChangeNotifier {
   Future<void> _noteLeft(String today, int? left) async {
     await store.setSetting(CheckKeys.checksLeft, left?.toString());
     await store.setSetting(CheckKeys.checksLeftDay, left == null ? null : today);
+  }
+
+  /// A released version newer than this one, or null. Not while a forced update is showing: that
+  /// page already says to update.
+  Future<String?> newVersion() async {
+    final latest = await store.getSetting(CheckKeys.latestVersion);
+    if (latest == null || compareVersions(appVersion(), latest) >= 0) return null;
+    if (await forceUpdate() != null) return null;
+    return latest;
+  }
+
+  /// A newer version the user hasn't been told about on opening the app; marks it told.
+  Future<String?> takeNewVersion() async {
+    final newer = await newVersion();
+    if (newer == null || newer == await store.getSetting(CheckKeys.latestNotified)) return null;
+    await store.setSetting(CheckKeys.latestNotified, newer);
+    return newer;
   }
 
   /// The announcement if it hasn't been shown yet; marks it shown.

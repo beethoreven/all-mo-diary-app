@@ -16,6 +16,7 @@ import '../shell.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'font_settings_page.dart';
+import 'text_pages.dart' show openLink;
 
 /// Saves a new user name and stamps when it changed, so the newer name wins in the cloud.
 Future<void> saveUserName(WidgetRef ref, String name) async {
@@ -264,6 +265,14 @@ class _VersionTile extends ConsumerWidget {
   const _VersionTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) =>
-      ListTile(title: const Text('App 版本'), subtitle: Text(ref.watch(appVersionProvider)));
+  Widget build(BuildContext context, WidgetRef ref) {
+    final current = ref.watch(appVersionProvider);
+    final latest = ref.watch(settingsProvider).value?.raw[CheckKeys.latestVersion];
+    final newer = latest != null && DailyCheckService.compareVersions(current, latest) < 0;
+    return ListTile(
+      title: const Text('App 版本'),
+      subtitle: Text(newer ? '$current（有新版本 $latest 可以下載）' : current),
+      trailing: newer ? TextButton(onPressed: () => openLink(context, UpdateLinks.website), child: const Text('下載')) : null,
+    );
+  }
 }

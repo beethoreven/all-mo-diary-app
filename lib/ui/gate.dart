@@ -63,6 +63,22 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     // Unsent feedback (no network when it was sent) goes out now, at most 5 tries a day.
     unawaited(ref.read(feedbackServiceProvider).retryQueued().catchError((_) => 0));
     if (!mounted) return;
+    final newer = await check.takeNewVersion();
+    if (newer != null && mounted) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('有新版本'),
+          content: Text('全心日記 $newer 已經可以下載（目前是 ${ref.read(appVersionProvider)}）。'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('之後再說')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('前往下載')),
+          ],
+        ),
+      );
+      if (go == true && mounted) openLink(context, UpdateLinks.website);
+    }
+    if (!mounted) return;
     final text = await check.takeAnnouncement();
     if (text != null && mounted) {
       await showDialog<void>(

@@ -33,11 +33,17 @@ void main() {
   /// What the server says about the font list in its next answers.
   late Map<String, Object?> fontsAnswer;
 
+  /// The newest release the server reports (null: it doesn't know), and its minimum version.
+  String? latestAnswer;
+  late String minAnswer;
+
   setUp(() {
     images = Directory.systemTemp.createTempSync('amd_check_');
     store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
     left = 3;
     fontsAnswer = {'status': 'none'};
+    latestAnswer = null;
+    minAnswer = '0.1.0';
   });
 
   tearDown(() async {
@@ -64,8 +70,9 @@ void main() {
         // As bytes: the font list has Chinese in it, and the server answers in UTF-8.
         return http.Response.bytes(
             utf8.encode(jsonEncode({
-              'min_app_version': '0.1.0',
-              'force_update': false,
+              'min_app_version': minAnswer,
+              'force_update': DailyCheckService.compareVersions('1.0.0', minAnswer) < 0,
+              'latest_version': latestAnswer,
               'force_reason': '',
               'update_url': '',
               'announcement': '',
@@ -80,12 +87,46 @@ void main() {
 
   test('each check says how many checks are left today', () async {
     final check = await service();
-    expect(await check.run(), '已是最新（今天還可以檢查 2 次）');
+    expect(await check.run(), 'App 已是最新版，字體清單已是最新（今天還可以檢查 2 次）');
     expect(await check.checksLeftToday(), 2);
-    expect(await check.run(), '已是最新（今天還可以檢查 1 次）');
-    expect(await check.run(), '已是最新（今天還可以檢查 0 次）');
+    expect(await check.run(), 'App 已是最新版，字體清單已是最新（今天還可以檢查 1 次）');
+    expect(await check.run(), 'App 已是最新版，字體清單已是最新（今天還可以檢查 0 次）');
     expect(await check.run(), '今天的檢查次數已經用完，明天會自動恢復');
     expect(await check.checksLeftToday(), 0);
+  });
+
+  test('a newer release is said in the check, and once on opening the app', () async {
+    final check = await service();
+    left = 10;
+    latestAnswer = '1.0.0';
+    expect(await check.run(), startsWith('App 已是最新版'));
+    expect(await check.takeNewVersion(), isNull);
+
+    latestAnswer = '1.2.0';
+    expect(await check.run(), startsWith('有新版本 1.2.0 可以下載，字體清單已是最新'));
+    expect(await check.takeNewVersion(), '1.2.0');
+    expect(await check.takeNewVersion(), isNull, reason: 'told once');
+
+    latestAnswer = null; // the server doesn't know right now: what was known stays
+    expect(await check.run(), startsWith('有新版本 1.2.0'));
+
+    latestAnswer = '1.3.0';
+    await check.run();
+    expect(await check.takeNewVersion(), '1.3.0', reason: 'a newer one is told again');
+
+    latestAnswer = 'v1.4';
+    await check.run();
+    expect(await store.getSetting(CheckKeys.latestVersion), '1.3.0', reason: 'not a version: ignored');
+  });
+
+  test('while a forced update shows, no separate new-version notice', () async {
+    final check = await service();
+    left = 10;
+    latestAnswer = '2.0.0';
+    minAnswer = '2.0.0';
+    await check.run();
+    expect(await check.forceUpdate(), isNotNull);
+    expect(await check.takeNewVersion(), isNull);
   });
 
   test("yesterday's count says nothing today", () async {
@@ -115,7 +156,7 @@ void main() {
       },
     };
     final check = await service();
-    expect(await check.run(), startsWith('已更新字體清單'));
+    expect(await check.run(), contains('已更新字體清單'));
     final entries = await fontEntries();
     expect(entries.single.packages, ['全字庫正楷體']);
     expect(entries.single.paragraphs.single.text, source);
