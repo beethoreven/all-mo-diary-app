@@ -41,7 +41,7 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 
 匯入另外接受沒加密的「轉移包」：內容相同的 zip，在電腦上做出來，用來把其他 App 的日記搬進來。App 自己不會匯出這種檔案。
 
-**格式版本**：檔案裡的 `data.json` 記著格式版本，跟 App 的版本號分開算（第 1 版是 App 1.0.0，第 2 版從 1.1.0 起多了影片，第 3 版從 1.4.0 起每篇多了心情）。比這支 App 新的檔案不能匯入，會請使用者先更新；比較舊的檔案，App 只把 `data.json`（不含圖片與影片）送到後端，由後端一版一版轉成最新格式（1→2→3），轉完就丟、不保存，需要登入與網路，每個帳號每天 5 次。每一版的欄位定義、轉換程式與樣本檔都在 router-backend 的 `apps/all_mo_diary/export_formats/`；最新一版的樣本同時是這裡的 `test/fixtures/export_v3.json`，測試確認匯出的內容跟它一致。改格式時兩邊要一起改（做法寫在那個資料夾的 `__init__.py` 開頭）。
+**格式版本**：檔案裡的 `data.json` 記著格式版本，跟 App 的版本號分開算（第 1 版是 App 1.0.0，第 2 版從 1.1.0 起多了影片，第 3 版從 2.0.0 起每篇多了心情）。比這支 App 新的檔案不能匯入，會請使用者先更新；比較舊的檔案，App 只把 `data.json`（不含圖片與影片）送到後端，由後端一版一版轉成最新格式（1→2→3），轉完就丟、不保存，需要登入與網路，每個帳號每天 5 次。每一版的欄位定義、轉換程式與樣本檔都在 router-backend 的 `apps/all_mo_diary/export_formats/`；最新一版的樣本同時是這裡的 `test/fixtures/export_v3.json`，測試確認匯出的內容跟它一致。改格式時兩邊要一起改（做法寫在那個資料夾的 `__init__.py` 開頭）。
 
 一次可以選好幾個檔案，會一個接一個匯入。其中一個不能匯入（損壞、另一個帳號匯出的、不是匯出檔）時只略過那一個，其他照樣匯入，最後列出哪些沒匯入與原因。同一天手機上已有另一篇日記時，每個檔案各問一次。
 
@@ -188,7 +188,7 @@ Export packs every diary, image and video into one file in the user's Drive, enc
 
 Import also takes a "transfer package": a zip with the same contents, not encrypted, made on a computer to bring diaries from another app. The app itself never exports one.
 
-**Format versions**: the file's `data.json` carries a format version, counted apart from the app version (1 is app 1.0.0, 2 added videos from 1.1.0, 3 added each diary's mood from 1.4.0). A file newer than the app can't be imported and the user is asked to update; for an older file the app sends only `data.json` (no images or videos) to the backend, which converts it one version at a time (1→2→3) and keeps nothing. That needs sign-in and a network, five times a day per account. Each version's field rules, converters and samples live in router-backend's `apps/all_mo_diary/export_formats/`; the latest sample is also `test/fixtures/export_v3.json` here, and a test checks the export matches it. A format change touches both sides (the steps are at the top of that folder's `__init__.py`).
+**Format versions**: the file's `data.json` carries a format version, counted apart from the app version (1 is app 1.0.0, 2 added videos from 1.1.0, 3 added each diary's mood from 2.0.0). A file newer than the app can't be imported and the user is asked to update; for an older file the app sends only `data.json` (no images or videos) to the backend, which converts it one version at a time (1→2→3) and keeps nothing. That needs sign-in and a network, five times a day per account. Each version's field rules, converters and samples live in router-backend's `apps/all_mo_diary/export_formats/`; the latest sample is also `test/fixtures/export_v3.json` here, and a test checks the export matches it. A format change touches both sides (the steps are at the top of that folder's `__init__.py`).
 
 Several files can be picked at once and are imported one after another. A file that can't be imported (damaged, exported by another account, not an export) is left out on its own while the others still come in, and the end lists what was left out and why. When the phone already has another diary on the same day, each file is asked about separately.
 

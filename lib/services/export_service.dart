@@ -100,7 +100,7 @@ class ExportService {
   /// (router-backend apps/all_mo_diary/export_formats/, whose samples/v3.json this export matches).
   /// - 1: app 1.0.0.
   /// - 2: app 1.1.0. Diaries may hold videos (`videos/` in the zip); data.json is unchanged.
-  /// - 3: app 1.4.0. Each diary has a mood (a Mood code, or null for none).
+  /// - 3: app 2.0.0. Each diary has a mood (a Mood code, or null for none).
   static const formatVersion = 3;
 
   /// What export or import is doing now (null when neither runs), for the page to show. Kept here,
