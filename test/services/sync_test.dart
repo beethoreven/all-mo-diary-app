@@ -10,7 +10,7 @@ import 'package:allmodiary/domain/mood.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/drive_store.dart';
 import 'package:allmodiary/services/sync_engine.dart';
-import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
@@ -118,6 +118,26 @@ void main() {
     expect((await a.store.diaryOn(day))!.mood, isNull);
     final again = jsonDecode(utf8.decode(cloud.files.values.singleWhere((f) => f.name.startsWith('amd_diary_')).bytes));
     expect((again as Map).containsKey('mood'), isFalse);
+  });
+
+  test('after the upgrade, moods an older app dropped come down once; changes here are kept', () async {
+    final d1 = await a.store.save(DiaryInput(day: day, title: '開心的', body: DiaryBody.empty, mood: Mood.happy));
+    final d2 = await a.store.save(DiaryInput(day: day.addDays(1), title: '緊張的', body: DiaryBody.empty, mood: Mood.nervous));
+    await a.sync.setDiariesOn(true);
+    await b.sync.setDiariesOn(true);
+    // What the older app on b did: it stored both diaries without the mood, as new as the cloud copy.
+    for (final r in await b.store.allDiaryRows()) {
+      await b.store.applyRemote(r.copyWith(mood: const Value(null)));
+    }
+    await b.sync.syncNow();
+    expect((await b.store.byId(d1.id))!.mood, isNull, reason: 'without the upgrade, nothing comes down again');
+
+    await b.store.save(DiaryInput(id: d2.id, day: d2.day, title: '在 b 改過', body: DiaryBody.empty));
+    await b.store.setSetting(SyncKeys.refetchDiaries, '1'); // what the database upgrade sets
+    await b.sync.syncNow();
+    expect((await b.store.byId(d1.id))!.mood, Mood.happy);
+    expect((await b.store.byId(d2.id))!.title, '在 b 改過', reason: 'a diary changed here is not replaced');
+    expect(await b.store.getSetting(SyncKeys.refetchDiaries), isNull, reason: 'only once');
   });
 
   test('the user name syncs, newer wins', () async {

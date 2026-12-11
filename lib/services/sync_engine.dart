@@ -32,6 +32,11 @@ abstract final class SyncKeys {
 
   /// When the user name was last changed on this phone (ms), to compare with the cloud copy.
   static const profileUpdatedAt = 'profile_updated_at';
+
+  /// '1' after an upgrade that added a field to diaries (schema 5, after mood): the next diary sync downloads
+  /// every cloud diary that is as new as the one here and not changed here, because an older app
+  /// stored it without that field. Set by the database migration; cleared once the sync succeeds.
+  static const refetchDiaries = 'sync_refetch_diaries';
 }
 
 enum SyncState { idle, running, ok, error }
@@ -381,13 +386,17 @@ class SyncEngine extends ChangeNotifier {
       }
     }
     final local = {for (final r in await store.allDiaryRows()) r.id: r};
+    final refetch = await store.getSetting(SyncKeys.refetchDiaries) == '1';
     var down = 0, up = 0, skipped = 0;
 
     // Cloud → phone: anything newer in the cloud than here.
     for (final e in cloudDiaries.entries) {
       final cloudU = int.tryParse(e.value.props['u'] ?? '') ?? 0;
       final mine = local[e.key];
-      if (mine != null && mine.updatedAt >= cloudU) continue;
+      if (mine != null && mine.updatedAt > cloudU) continue;
+      // Same version: nothing to do, except once after an upgrade (see SyncKeys.refetchDiaries). A
+      // diary changed here is never replaced; it goes up below.
+      if (mine != null && mine.updatedAt == cloudU && (!refetch || mine.dirty)) continue;
       final raw = await cloud.readAppData(e.value.id);
       final remote = _decode((jsonDecode(utf8.decode(raw)) as Map).cast<String, Object?>());
       if (remote == null) continue;
@@ -415,7 +424,8 @@ class SyncEngine extends ChangeNotifier {
       up++;
     }
     await _syncProfile(cloud, profile);
-    AppLog.info('sync.diaries', {'down': down, 'up': up, 'skipped': skipped});
+    if (refetch) await store.deleteSetting(SyncKeys.refetchDiaries);
+    AppLog.info('sync.diaries', {'down': down, 'up': up, 'skipped': skipped, if (refetch) 'refetch': true});
   }
 
   /// The user name (synced with the diaries). The newer change wins.

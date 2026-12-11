@@ -1,3 +1,4 @@
+import 'package:allmodiary/services/sync_engine.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
@@ -98,8 +99,33 @@ void main() {
     expect((await store.draft('edit:d1'))!.mood, isNull);
     expect((await store.allDiaryRows()).single.dirty, isFalse, reason: 'adding the column uploads nothing again');
 
+    expect(await store.getSetting(SyncKeys.refetchDiaries), '1',
+        reason: 'the next sync downloads again what an older app stored without moods');
+
     final saved = await store.save(DiaryInput(id: 'd1', day: old.day, title: '舊的', body: old.body, mood: Mood.happy));
     expect(saved.mood, Mood.happy);
+  });
+
+  test('a database from app 2.0.0 (moods, schema 4) also downloads its diaries again once', () async {
+    final store = open((raw) {
+      for (final sql in [_diaries, _drafts, _settings, _mediaV3, _index]) {
+        raw.execute(sql);
+      }
+      raw.execute('ALTER TABLE diaries ADD COLUMN mood TEXT NULL');
+      raw.execute('ALTER TABLE drafts ADD COLUMN mood TEXT NULL');
+      raw.execute("INSERT INTO diaries (id, day, title, body, body_plain, mood, created_at, updated_at, deleted, dirty) "
+          "VALUES ('d1', '2026-11-10', '心情', '[{\"insert\":\"\\n\"}]', '', 'calm', 1, 2, 0, 0)");
+      raw.execute('PRAGMA user_version = 4');
+    });
+    addTearDown(store.db.close);
+    expect((await store.byId('d1'))!.mood, Mood.calm);
+    expect(await store.getSetting(SyncKeys.refetchDiaries), '1');
+  });
+
+  test('a new install needs nothing downloaded again', () async {
+    final store = open((raw) {});
+    addTearDown(store.db.close);
+    expect(await store.getSetting(SyncKeys.refetchDiaries), isNull);
   });
 
   test('a new install has the same tables', () async {
