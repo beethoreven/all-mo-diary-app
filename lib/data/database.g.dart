@@ -55,6 +55,15 @@ class $DiariesTable extends Diaries with TableInfo<$DiariesTable, DiaryRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: true,
   );
+  static const VerificationMeta _moodMeta = const VerificationMeta('mood');
+  @override
+  late final GeneratedColumn<String> mood = GeneratedColumn<String>(
+    'mood',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _createdAtMeta = const VerificationMeta(
     'createdAt',
   );
@@ -112,6 +121,7 @@ class $DiariesTable extends Diaries with TableInfo<$DiariesTable, DiaryRow> {
     title,
     body,
     bodyPlain,
+    mood,
     createdAt,
     updatedAt,
     deleted,
@@ -165,6 +175,12 @@ class $DiariesTable extends Diaries with TableInfo<$DiariesTable, DiaryRow> {
       );
     } else if (isInserting) {
       context.missing(_bodyPlainMeta);
+    }
+    if (data.containsKey('mood')) {
+      context.handle(
+        _moodMeta,
+        mood.isAcceptableOrUnknown(data['mood']!, _moodMeta),
+      );
     }
     if (data.containsKey('created_at')) {
       context.handle(
@@ -223,6 +239,10 @@ class $DiariesTable extends Diaries with TableInfo<$DiariesTable, DiaryRow> {
         DriftSqlType.string,
         data['${effectivePrefix}body_plain'],
       )!,
+      mood: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mood'],
+      ),
       createdAt: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}created_at'],
@@ -261,6 +281,9 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
 
   /// The body's plain text, kept for search so search never parses JSON.
   final String bodyPlain;
+
+  /// Mood.code, or null when none is chosen.
+  final String? mood;
   final int createdAt;
   final int updatedAt;
   final bool deleted;
@@ -273,6 +296,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
     required this.title,
     required this.body,
     required this.bodyPlain,
+    this.mood,
     required this.createdAt,
     required this.updatedAt,
     required this.deleted,
@@ -286,6 +310,9 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
     map['title'] = Variable<String>(title);
     map['body'] = Variable<String>(body);
     map['body_plain'] = Variable<String>(bodyPlain);
+    if (!nullToAbsent || mood != null) {
+      map['mood'] = Variable<String>(mood);
+    }
     map['created_at'] = Variable<int>(createdAt);
     map['updated_at'] = Variable<int>(updatedAt);
     map['deleted'] = Variable<bool>(deleted);
@@ -300,6 +327,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
       title: Value(title),
       body: Value(body),
       bodyPlain: Value(bodyPlain),
+      mood: mood == null && nullToAbsent ? const Value.absent() : Value(mood),
       createdAt: Value(createdAt),
       updatedAt: Value(updatedAt),
       deleted: Value(deleted),
@@ -318,6 +346,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
       title: serializer.fromJson<String>(json['title']),
       body: serializer.fromJson<String>(json['body']),
       bodyPlain: serializer.fromJson<String>(json['bodyPlain']),
+      mood: serializer.fromJson<String?>(json['mood']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
       updatedAt: serializer.fromJson<int>(json['updatedAt']),
       deleted: serializer.fromJson<bool>(json['deleted']),
@@ -333,6 +362,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
       'title': serializer.toJson<String>(title),
       'body': serializer.toJson<String>(body),
       'bodyPlain': serializer.toJson<String>(bodyPlain),
+      'mood': serializer.toJson<String?>(mood),
       'createdAt': serializer.toJson<int>(createdAt),
       'updatedAt': serializer.toJson<int>(updatedAt),
       'deleted': serializer.toJson<bool>(deleted),
@@ -346,6 +376,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
     String? title,
     String? body,
     String? bodyPlain,
+    Value<String?> mood = const Value.absent(),
     int? createdAt,
     int? updatedAt,
     bool? deleted,
@@ -356,6 +387,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
     title: title ?? this.title,
     body: body ?? this.body,
     bodyPlain: bodyPlain ?? this.bodyPlain,
+    mood: mood.present ? mood.value : this.mood,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     deleted: deleted ?? this.deleted,
@@ -368,6 +400,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
       title: data.title.present ? data.title.value : this.title,
       body: data.body.present ? data.body.value : this.body,
       bodyPlain: data.bodyPlain.present ? data.bodyPlain.value : this.bodyPlain,
+      mood: data.mood.present ? data.mood.value : this.mood,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
       deleted: data.deleted.present ? data.deleted.value : this.deleted,
@@ -383,6 +416,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
           ..write('title: $title, ')
           ..write('body: $body, ')
           ..write('bodyPlain: $bodyPlain, ')
+          ..write('mood: $mood, ')
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('deleted: $deleted, ')
@@ -398,6 +432,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
     title,
     body,
     bodyPlain,
+    mood,
     createdAt,
     updatedAt,
     deleted,
@@ -412,6 +447,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
           other.title == this.title &&
           other.body == this.body &&
           other.bodyPlain == this.bodyPlain &&
+          other.mood == this.mood &&
           other.createdAt == this.createdAt &&
           other.updatedAt == this.updatedAt &&
           other.deleted == this.deleted &&
@@ -424,6 +460,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
   final Value<String> title;
   final Value<String> body;
   final Value<String> bodyPlain;
+  final Value<String?> mood;
   final Value<int> createdAt;
   final Value<int> updatedAt;
   final Value<bool> deleted;
@@ -435,6 +472,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
     this.title = const Value.absent(),
     this.body = const Value.absent(),
     this.bodyPlain = const Value.absent(),
+    this.mood = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.updatedAt = const Value.absent(),
     this.deleted = const Value.absent(),
@@ -447,6 +485,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
     required String title,
     required String body,
     required String bodyPlain,
+    this.mood = const Value.absent(),
     required int createdAt,
     required int updatedAt,
     this.deleted = const Value.absent(),
@@ -465,6 +504,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
     Expression<String>? title,
     Expression<String>? body,
     Expression<String>? bodyPlain,
+    Expression<String>? mood,
     Expression<int>? createdAt,
     Expression<int>? updatedAt,
     Expression<bool>? deleted,
@@ -477,6 +517,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
       if (title != null) 'title': title,
       if (body != null) 'body': body,
       if (bodyPlain != null) 'body_plain': bodyPlain,
+      if (mood != null) 'mood': mood,
       if (createdAt != null) 'created_at': createdAt,
       if (updatedAt != null) 'updated_at': updatedAt,
       if (deleted != null) 'deleted': deleted,
@@ -491,6 +532,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
     Value<String>? title,
     Value<String>? body,
     Value<String>? bodyPlain,
+    Value<String?>? mood,
     Value<int>? createdAt,
     Value<int>? updatedAt,
     Value<bool>? deleted,
@@ -503,6 +545,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
       title: title ?? this.title,
       body: body ?? this.body,
       bodyPlain: bodyPlain ?? this.bodyPlain,
+      mood: mood ?? this.mood,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       deleted: deleted ?? this.deleted,
@@ -528,6 +571,9 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
     }
     if (bodyPlain.present) {
       map['body_plain'] = Variable<String>(bodyPlain.value);
+    }
+    if (mood.present) {
+      map['mood'] = Variable<String>(mood.value);
     }
     if (createdAt.present) {
       map['created_at'] = Variable<int>(createdAt.value);
@@ -555,6 +601,7 @@ class DiariesCompanion extends UpdateCompanion<DiaryRow> {
           ..write('title: $title, ')
           ..write('body: $body, ')
           ..write('bodyPlain: $bodyPlain, ')
+          ..write('mood: $mood, ')
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('deleted: $deleted, ')
@@ -617,6 +664,15 @@ class $DraftsTable extends Drafts with TableInfo<$DraftsTable, DraftRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: true,
   );
+  static const VerificationMeta _moodMeta = const VerificationMeta('mood');
+  @override
+  late final GeneratedColumn<String> mood = GeneratedColumn<String>(
+    'mood',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _updatedAtMeta = const VerificationMeta(
     'updatedAt',
   );
@@ -635,6 +691,7 @@ class $DraftsTable extends Drafts with TableInfo<$DraftsTable, DraftRow> {
     day,
     title,
     body,
+    mood,
     updatedAt,
   ];
   @override
@@ -687,6 +744,12 @@ class $DraftsTable extends Drafts with TableInfo<$DraftsTable, DraftRow> {
     } else if (isInserting) {
       context.missing(_bodyMeta);
     }
+    if (data.containsKey('mood')) {
+      context.handle(
+        _moodMeta,
+        mood.isAcceptableOrUnknown(data['mood']!, _moodMeta),
+      );
+    }
     if (data.containsKey('updated_at')) {
       context.handle(
         _updatedAtMeta,
@@ -724,6 +787,10 @@ class $DraftsTable extends Drafts with TableInfo<$DraftsTable, DraftRow> {
         DriftSqlType.string,
         data['${effectivePrefix}body'],
       )!,
+      mood: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mood'],
+      ),
       updatedAt: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}updated_at'],
@@ -744,6 +811,9 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
   final String day;
   final String title;
   final String body;
+
+  /// Mood.code, or null when none is chosen.
+  final String? mood;
   final int updatedAt;
   const DraftRow({
     required this.key,
@@ -751,6 +821,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
     required this.day,
     required this.title,
     required this.body,
+    this.mood,
     required this.updatedAt,
   });
   @override
@@ -763,6 +834,9 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
     map['day'] = Variable<String>(day);
     map['title'] = Variable<String>(title);
     map['body'] = Variable<String>(body);
+    if (!nullToAbsent || mood != null) {
+      map['mood'] = Variable<String>(mood);
+    }
     map['updated_at'] = Variable<int>(updatedAt);
     return map;
   }
@@ -776,6 +850,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
       day: Value(day),
       title: Value(title),
       body: Value(body),
+      mood: mood == null && nullToAbsent ? const Value.absent() : Value(mood),
       updatedAt: Value(updatedAt),
     );
   }
@@ -791,6 +866,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
       day: serializer.fromJson<String>(json['day']),
       title: serializer.fromJson<String>(json['title']),
       body: serializer.fromJson<String>(json['body']),
+      mood: serializer.fromJson<String?>(json['mood']),
       updatedAt: serializer.fromJson<int>(json['updatedAt']),
     );
   }
@@ -803,6 +879,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
       'day': serializer.toJson<String>(day),
       'title': serializer.toJson<String>(title),
       'body': serializer.toJson<String>(body),
+      'mood': serializer.toJson<String?>(mood),
       'updatedAt': serializer.toJson<int>(updatedAt),
     };
   }
@@ -813,6 +890,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
     String? day,
     String? title,
     String? body,
+    Value<String?> mood = const Value.absent(),
     int? updatedAt,
   }) => DraftRow(
     key: key ?? this.key,
@@ -820,6 +898,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
     day: day ?? this.day,
     title: title ?? this.title,
     body: body ?? this.body,
+    mood: mood.present ? mood.value : this.mood,
     updatedAt: updatedAt ?? this.updatedAt,
   );
   DraftRow copyWithCompanion(DraftsCompanion data) {
@@ -829,6 +908,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
       day: data.day.present ? data.day.value : this.day,
       title: data.title.present ? data.title.value : this.title,
       body: data.body.present ? data.body.value : this.body,
+      mood: data.mood.present ? data.mood.value : this.mood,
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
     );
   }
@@ -841,13 +921,15 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
           ..write('day: $day, ')
           ..write('title: $title, ')
           ..write('body: $body, ')
+          ..write('mood: $mood, ')
           ..write('updatedAt: $updatedAt')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode => Object.hash(key, diaryId, day, title, body, updatedAt);
+  int get hashCode =>
+      Object.hash(key, diaryId, day, title, body, mood, updatedAt);
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -857,6 +939,7 @@ class DraftRow extends DataClass implements Insertable<DraftRow> {
           other.day == this.day &&
           other.title == this.title &&
           other.body == this.body &&
+          other.mood == this.mood &&
           other.updatedAt == this.updatedAt);
 }
 
@@ -866,6 +949,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
   final Value<String> day;
   final Value<String> title;
   final Value<String> body;
+  final Value<String?> mood;
   final Value<int> updatedAt;
   final Value<int> rowid;
   const DraftsCompanion({
@@ -874,6 +958,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
     this.day = const Value.absent(),
     this.title = const Value.absent(),
     this.body = const Value.absent(),
+    this.mood = const Value.absent(),
     this.updatedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -883,6 +968,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
     required String day,
     required String title,
     required String body,
+    this.mood = const Value.absent(),
     required int updatedAt,
     this.rowid = const Value.absent(),
   }) : key = Value(key),
@@ -896,6 +982,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
     Expression<String>? day,
     Expression<String>? title,
     Expression<String>? body,
+    Expression<String>? mood,
     Expression<int>? updatedAt,
     Expression<int>? rowid,
   }) {
@@ -905,6 +992,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
       if (day != null) 'day': day,
       if (title != null) 'title': title,
       if (body != null) 'body': body,
+      if (mood != null) 'mood': mood,
       if (updatedAt != null) 'updated_at': updatedAt,
       if (rowid != null) 'rowid': rowid,
     });
@@ -916,6 +1004,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
     Value<String>? day,
     Value<String>? title,
     Value<String>? body,
+    Value<String?>? mood,
     Value<int>? updatedAt,
     Value<int>? rowid,
   }) {
@@ -925,6 +1014,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
       day: day ?? this.day,
       title: title ?? this.title,
       body: body ?? this.body,
+      mood: mood ?? this.mood,
       updatedAt: updatedAt ?? this.updatedAt,
       rowid: rowid ?? this.rowid,
     );
@@ -948,6 +1038,9 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
     if (body.present) {
       map['body'] = Variable<String>(body.value);
     }
+    if (mood.present) {
+      map['mood'] = Variable<String>(mood.value);
+    }
     if (updatedAt.present) {
       map['updated_at'] = Variable<int>(updatedAt.value);
     }
@@ -965,6 +1058,7 @@ class DraftsCompanion extends UpdateCompanion<DraftRow> {
           ..write('day: $day, ')
           ..write('title: $title, ')
           ..write('body: $body, ')
+          ..write('mood: $mood, ')
           ..write('updatedAt: $updatedAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -1620,6 +1714,7 @@ typedef $$DiariesTableCreateCompanionBuilder = DiariesCompanion Function({
   required String title,
   required String body,
   required String bodyPlain,
+  Value<String?> mood,
   required int createdAt,
   required int updatedAt,
   Value<bool> deleted,
@@ -1632,6 +1727,7 @@ typedef $$DiariesTableUpdateCompanionBuilder = DiariesCompanion Function({
   Value<String> title,
   Value<String> body,
   Value<String> bodyPlain,
+  Value<String?> mood,
   Value<int> createdAt,
   Value<int> updatedAt,
   Value<bool> deleted,
@@ -1669,6 +1765,11 @@ class $$DiariesTableFilterComposer extends Composer<_$AppDb, $DiariesTable> {
 
   ColumnFilters<String> get bodyPlain => $composableBuilder(
     column: $table.bodyPlain,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get mood => $composableBuilder(
+    column: $table.mood,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -1726,6 +1827,11 @@ class $$DiariesTableOrderingComposer extends Composer<_$AppDb, $DiariesTable> {
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get mood => $composableBuilder(
+    column: $table.mood,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get createdAt => $composableBuilder(
     column: $table.createdAt,
     builder: (column) => ColumnOrderings(column),
@@ -1770,6 +1876,9 @@ class $$DiariesTableAnnotationComposer
 
   GeneratedColumn<String> get bodyPlain =>
       $composableBuilder(column: $table.bodyPlain, builder: (column) => column);
+
+  GeneratedColumn<String> get mood =>
+      $composableBuilder(column: $table.mood, builder: (column) => column);
 
   GeneratedColumn<int> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
@@ -1817,6 +1926,7 @@ class $$DiariesTableTableManager
                 Value<String> title = const Value.absent(),
                 Value<String> body = const Value.absent(),
                 Value<String> bodyPlain = const Value.absent(),
+                Value<String?> mood = const Value.absent(),
                 Value<int> createdAt = const Value.absent(),
                 Value<int> updatedAt = const Value.absent(),
                 Value<bool> deleted = const Value.absent(),
@@ -1828,6 +1938,7 @@ class $$DiariesTableTableManager
                 title: title,
                 body: body,
                 bodyPlain: bodyPlain,
+                mood: mood,
                 createdAt: createdAt,
                 updatedAt: updatedAt,
                 deleted: deleted,
@@ -1841,6 +1952,7 @@ class $$DiariesTableTableManager
                 required String title,
                 required String body,
                 required String bodyPlain,
+                Value<String?> mood = const Value.absent(),
                 required int createdAt,
                 required int updatedAt,
                 Value<bool> deleted = const Value.absent(),
@@ -1852,6 +1964,7 @@ class $$DiariesTableTableManager
                 title: title,
                 body: body,
                 bodyPlain: bodyPlain,
+                mood: mood,
                 createdAt: createdAt,
                 updatedAt: updatedAt,
                 deleted: deleted,
@@ -1895,6 +2008,7 @@ typedef $$DraftsTableCreateCompanionBuilder = DraftsCompanion Function({
   required String day,
   required String title,
   required String body,
+  Value<String?> mood,
   required int updatedAt,
   Value<int> rowid,
 });
@@ -1904,6 +2018,7 @@ typedef $$DraftsTableUpdateCompanionBuilder = DraftsCompanion Function({
   Value<String> day,
   Value<String> title,
   Value<String> body,
+  Value<String?> mood,
   Value<int> updatedAt,
   Value<int> rowid,
 });
@@ -1938,6 +2053,11 @@ class $$DraftsTableFilterComposer extends Composer<_$AppDb, $DraftsTable> {
 
   ColumnFilters<String> get body => $composableBuilder(
     column: $table.body,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get mood => $composableBuilder(
+    column: $table.mood,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -1980,6 +2100,11 @@ class $$DraftsTableOrderingComposer extends Composer<_$AppDb, $DraftsTable> {
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get mood => $composableBuilder(
+    column: $table.mood,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get updatedAt => $composableBuilder(
     column: $table.updatedAt,
     builder: (column) => ColumnOrderings(column),
@@ -2008,6 +2133,9 @@ class $$DraftsTableAnnotationComposer extends Composer<_$AppDb, $DraftsTable> {
 
   GeneratedColumn<String> get body =>
       $composableBuilder(column: $table.body, builder: (column) => column);
+
+  GeneratedColumn<String> get mood =>
+      $composableBuilder(column: $table.mood, builder: (column) => column);
 
   GeneratedColumn<int> get updatedAt =>
       $composableBuilder(column: $table.updatedAt, builder: (column) => column);
@@ -2046,6 +2174,7 @@ class $$DraftsTableTableManager
                 Value<String> day = const Value.absent(),
                 Value<String> title = const Value.absent(),
                 Value<String> body = const Value.absent(),
+                Value<String?> mood = const Value.absent(),
                 Value<int> updatedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => DraftsCompanion(
@@ -2054,6 +2183,7 @@ class $$DraftsTableTableManager
                 day: day,
                 title: title,
                 body: body,
+                mood: mood,
                 updatedAt: updatedAt,
                 rowid: rowid,
               ),
@@ -2064,6 +2194,7 @@ class $$DraftsTableTableManager
                 required String day,
                 required String title,
                 required String body,
+                Value<String?> mood = const Value.absent(),
                 required int updatedAt,
                 Value<int> rowid = const Value.absent(),
               }) => DraftsCompanion.insert(
@@ -2072,6 +2203,7 @@ class $$DraftsTableTableManager
                 day: day,
                 title: title,
                 body: body,
+                mood: mood,
                 updatedAt: updatedAt,
                 rowid: rowid,
               ),

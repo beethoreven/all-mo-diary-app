@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, gzip;
 
 import 'package:http/http.dart' as http;
 
@@ -69,18 +69,25 @@ class ApiClient {
     return (token: token, expiresAt: exp);
   }
 
-  Future<Map<String, dynamic>> _post(String path, Object body, {bool retried = false}) async {
+  Future<Map<String, dynamic>> _post(String path, Object body, {bool gzipBody = false, bool retried = false}) async {
     if (!configured) throw const ApiError(0, 'not_configured', '這個版本還沒設定後端網址');
     final a = auth;
     if (a == null) throw const NotSignedIn();
     final token = await a.backendToken();
+    final raw = utf8.encode(jsonEncode(body));
     http.Response resp;
     try {
       resp = await _http
           .post(Uri.parse('$_base$path'),
-              headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
-              body: utf8.encode(jsonEncode(body)))
-          .timeout(_timeout);
+              headers: {
+                'Authorization': 'Bearer $token',
+                'Content-Type': 'application/json',
+                'Accept-Encoding': 'gzip',
+                if (gzipBody) 'Content-Encoding': 'gzip',
+              },
+              body: gzipBody ? gzip.encode(raw) : raw)
+          // A whole diary takes a while to upload, convert and come back.
+          .timeout(path == '/api/v1/convert' ? const Duration(minutes: 3) : _timeout);
     } catch (e) {
       AppLog.warn('api.network_error', {'path': path, 'type': e.runtimeType.toString()});
       throw const ApiError(0, 'network', '無法連線到伺服器，請確認網路後再試');
@@ -89,7 +96,7 @@ class ApiClient {
       // The pass was refused: drop it and try once more (exchanged again if this launch's Google ID
       // token is still fresh; otherwise backendToken throws NotSignedIn and the user signs in again).
       await a.invalidateBackendToken();
-      return _post(path, body, retried: true);
+      return _post(path, body, gzipBody: gzipBody, retried: true);
     }
     Map<String, dynamic> json;
     try {
@@ -110,4 +117,9 @@ class ApiClient {
       '/api/v1/check', {'app_version': appVersion, 'platform': Platform.isIOS ? 'ios' : 'android', 'fonts_version': fontsVersion});
 
   Future<Map<String, dynamic>> feedback(Map<String, Object?> body) => _post('/api/v1/feedback', body);
+
+  /// Converts an old export's data.json to the latest format (only data.json: no images or videos),
+  /// gzipped. The server keeps nothing.
+  Future<Map<String, dynamic>> convert(Map<String, Object?> dataJson) =>
+      _post('/api/v1/convert', dataJson, gzipBody: true);
 }

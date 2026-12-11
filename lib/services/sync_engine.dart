@@ -11,6 +11,7 @@ import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
 import '../domain/diary.dart';
+import '../domain/mood.dart';
 import 'auth_service.dart';
 import 'drive_store.dart';
 
@@ -343,6 +344,8 @@ class SyncEngine extends ChangeNotifier {
         'day': r.day,
         'title': r.title,
         'body': r.body,
+        // Added later in format 1: older app versions ignore it.
+        if (r.mood != null) 'mood': r.mood,
         'created_at': r.createdAt,
         'updated_at': r.updatedAt,
         'deleted': r.deleted,
@@ -357,6 +360,7 @@ class SyncEngine extends ChangeNotifier {
       title: m['title'] is String ? m['title'] as String : '',
       body: body,
       bodyPlain: DiaryBody.plainText(body),
+      mood: Mood.tryParse(m['mood'])?.code,
       createdAt: m['created_at'] is int ? m['created_at'] as int : m['updated_at'] as int,
       updatedAt: m['updated_at'] as int,
       deleted: m['deleted'] == true,

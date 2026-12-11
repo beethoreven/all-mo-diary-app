@@ -29,11 +29,14 @@ class Diaries extends Table {
 
   /// The body's plain text, kept for search so search never parses JSON.
   TextColumn get bodyPlain => text()();
+
+  /// Mood.code, or null when none is chosen.
+  TextColumn get mood => text().nullable()();
   IntColumn get createdAt => integer()();
   IntColumn get updatedAt => integer()();
   BoolColumn get deleted => boolean().withDefault(const Constant(false))();
 
-  /// Changed since the last upload (for cloud sync later).
+  /// Changed since the last upload.
   BoolColumn get dirty => boolean().withDefault(const Constant(true))();
 
   @override
@@ -50,6 +53,9 @@ class Drafts extends Table {
   TextColumn get day => text()();
   TextColumn get title => text()();
   TextColumn get body => text()();
+
+  /// Mood.code, or null when none is chosen.
+  TextColumn get mood => text().nullable()();
   IntColumn get updatedAt => integer()();
 
   @override
@@ -101,7 +107,7 @@ class AppDb extends _$AppDb {
       ));
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -124,6 +130,11 @@ class AppDb extends _$AppDb {
           if (from < 3) {
             // The cloud switch covers videos too; its setting follows the new name.
             await customStatement("UPDATE settings SET key = 'sync_media' WHERE key = 'sync_images'");
+          }
+          if (from < 4) {
+            // Version 4 (moods): existing diaries and drafts have none.
+            await m.addColumn(diaries, diaries.mood);
+            await m.addColumn(drafts, drafts.mood);
           }
         },
       );

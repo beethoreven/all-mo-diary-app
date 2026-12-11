@@ -7,10 +7,12 @@ import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
+import 'package:allmodiary/domain/mood.dart';
 import 'package:allmodiary/services/api_client.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/daily_check.dart';
 import 'package:allmodiary/services/diagnostics.dart';
+import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/font_manager.dart';
 import 'package:allmodiary/services/sync_engine.dart';
 import 'package:allmodiary/services/video_service.dart';
@@ -18,6 +20,7 @@ import 'package:allmodiary/state/providers.dart';
 import 'package:allmodiary/ui/editor/toolbar.dart';
 import 'package:allmodiary/ui/editor/video_player_page.dart';
 import 'package:allmodiary/ui/editor/video_trim_page.dart';
+import 'package:allmodiary/ui/widgets/mood.dart';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
@@ -198,7 +201,7 @@ void main() {
     });
   });
 
-  appTest('tap an empty day → write → save → view; the calendar shows 日記', (tester) async {
+  appTest('tap an empty day → write → save → view; the calendar shows a plain dot', (tester) async {
     final store = await pumpApp(tester);
     expect(find.text('日記'), findsNothing);
     await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
@@ -221,9 +224,102 @@ void main() {
 
     await tester.tap(find.text('返回'));
     await settle(tester);
-    expect(find.text('日記'), findsOneWidget);
+    // No mood: a dot without a word.
+    expect(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），有日記$')), findsOneWidget);
+    expect(find.text('日記'), findsNothing);
+    expect(find.text('無'), findsNothing);
     final saved = await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 11)));
     expect(saved!.title, '下雨天');
+    expect(saved.mood, isNull);
+  });
+
+  group('mood', () {
+    Future<void> pick(WidgetTester tester, String from, String to) async {
+      await tester.tap(find.bySemanticsLabel('心情：$from'));
+      await settle(tester);
+      for (final word in ['無', '平靜', '開心', '憤怒', '憂鬱', '難受', '緊張']) {
+        expect(find.text(word), findsWidgets, reason: 'the list offers $word');
+      }
+      await tester.tap(find.text(to).last);
+      await settle(tester);
+    }
+
+    appTest('picked while writing: shown when viewing and on the calendar', (tester) async {
+      final store = await pumpApp(tester);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
+      await settle(tester);
+      expect(find.bySemanticsLabel('心情：無'), findsOneWidget);
+      await tester.enterText(find.widgetWithText(TextField, '標題'), '晴天');
+      await pick(tester, '無', '開心');
+      expect(find.bySemanticsLabel('心情：開心'), findsOneWidget);
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+
+      // Viewing: the mood next to the title, not a button.
+      expect(find.text('開心'), findsOneWidget);
+      expect(find.byType(PopupMenuButton<({Mood? mood})>), findsNothing);
+
+      await tester.tap(find.text('返回'));
+      await settle(tester);
+      expect(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），有日記，心情開心$')), findsOneWidget);
+      expect(find.text('開心'), findsOneWidget);
+      final saved = await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 11)));
+      expect(saved!.mood, Mood.happy);
+    });
+
+    appTest('changing only the mood counts as a change; 無 takes it away again', (tester) async {
+      final store = await pumpApp(tester,
+          diaries: [DiaryInput(day: const Day(2026, 11, 5), title: '心情', body: DiaryBody.empty, mood: Mood.calm)]);
+      expect(find.text('平靜'), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/05（四），有日記，心情平靜$')));
+      await settle(tester);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      await pick(tester, '平靜', '難受');
+      await tester.tap(find.text('取消'));
+      await settle(tester);
+      expect(find.text('要放棄這次的修改嗎？'), findsOneWidget);
+      await tester.tap(find.text('繼續寫'));
+      await settle(tester);
+
+      await pick(tester, '難受', '無');
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+      expect(find.text('無'), findsNothing, reason: 'viewing shows nothing when no mood is chosen');
+      final saved = await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 5)));
+      expect(saved!.mood, isNull);
+    });
+
+    appTest('on the calendar a plain dot sits where a mood dot does', (tester) async {
+      await pumpApp(tester, diaries: [
+        DiaryInput(day: const Day(2026, 11, 3), title: '沒心情', body: DiaryBody.empty),
+        DiaryInput(day: const Day(2026, 11, 4), title: '有心情', body: DiaryBody.empty, mood: Mood.nervous),
+      ]);
+      Offset dotIn(String day) => tester.getCenter(find.descendant(
+          of: find.bySemanticsLabel(RegExp('^2026/11/$day')), matching: find.byType(MoodDot)));
+      final plain = dotIn('03'), mood = dotIn('04');
+      expect(plain.dy, mood.dy);
+      final cell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/03')));
+      final moodCell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/04')));
+      expect(plain.dx - cell.left, closeTo(mood.dx - moodCell.left, 0.01), reason: 'not centred on its own');
+      expect(find.text('緊張'), findsOneWidget);
+    });
+
+    appTest('the smallest screen at a large text size: the title and the mood box fit', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await pumpApp(tester,
+          size: const Size(960, 1920),
+          diaries: [DiaryInput(day: const Day(2026, 11, 5), title: '一二三四五六七八九十一二三四五六七八九十', body: DiaryBody.empty, mood: Mood.gloomy)]);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/05')));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.bySemanticsLabel('心情：憂鬱').hitTestable(), findsOneWidget);
+    });
   });
 
   appTest('cancel with something written asks first', (tester) async {
@@ -447,7 +543,7 @@ void main() {
 
     final package = copyOf('transfer.zip', {
       'data.json': utf8.encode(jsonEncode({
-        'format_version': 2,
+        'format_version': ExportService.formatVersion,
         'user_name': null,
         'diaries': [
           {'id': 'd-moved', 'day': '2026-11-10', 'title': '搬過來的', 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
@@ -467,7 +563,7 @@ void main() {
     // others come in, and no copy stays.
     Map<String, List<int>> diaryOn(String day, String title) => {
           'data.json': utf8.encode(jsonEncode({
-            'format_version': 2,
+            'format_version': ExportService.formatVersion,
             'user_name': null,
             'diaries': [
               {'id': 'd-$day', 'day': day, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},

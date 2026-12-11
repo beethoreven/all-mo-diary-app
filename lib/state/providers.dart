@@ -109,6 +109,7 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     sync: ref.watch(syncEngineProvider),
     appVersion: () => ref.read(appVersionProvider),
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
+    api: ref.watch(apiClientProvider),
   );
 });
 

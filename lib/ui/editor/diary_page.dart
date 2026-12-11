@@ -12,12 +12,14 @@ import '../../data/database.dart';
 import '../../data/store.dart';
 import '../../domain/diary.dart';
 import '../../domain/font_catalog.dart';
+import '../../domain/mood.dart';
 import '../../domain/trim.dart';
 import '../../core/log.dart';
 import '../../services/video_service.dart';
 import '../../state/providers.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mood.dart';
 import 'body_editor.dart';
 import 'toolbar.dart';
 import 'video_player_page.dart';
@@ -57,6 +59,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   _Mode _mode = _Mode.create;
   Diary? _saved;
   late Day _day = widget.day;
+  Mood? _mood;
   bool _loading = true;
   bool _busy = false;
 
@@ -68,6 +71,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   String _baseTitle = '';
   String _baseBody = DiaryBody.empty;
   late Day _baseDay = widget.day;
+  Mood? _baseMood;
   String? _lastDraftSig;
 
   bool get _editing => _mode != _Mode.view;
@@ -202,14 +206,16 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
       }
       _saved = diary;
       if (resume != null) {
-        _enter(_Mode.edit, title: resume.title, body: resume.body, day: Day.parse(resume.day));
+        _enter(_Mode.edit,
+            title: resume.title, body: resume.body, day: Day.parse(resume.day), mood: Mood.tryParse(resume.mood));
       } else {
-        _enter(_Mode.view, title: diary.title, body: diary.body, day: diary.day);
+        _enter(_Mode.view, title: diary.title, body: diary.body, day: diary.day, mood: diary.mood);
       }
     } else if (resume != null) {
-      _enter(_Mode.create, title: resume.title, body: resume.body, day: Day.parse(resume.day));
+      _enter(_Mode.create,
+          title: resume.title, body: resume.body, day: Day.parse(resume.day), mood: Mood.tryParse(resume.mood));
     } else {
-      _enter(_Mode.create, title: '', body: DiaryBody.empty, day: widget.day);
+      _enter(_Mode.create, title: '', body: DiaryBody.empty, day: widget.day, mood: null);
       await _offerDraft(Store.newDraftKey(widget.day));
     }
     final body = _body;
@@ -218,16 +224,18 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   }
 
   /// Switches mode and loads content. In create/edit the baseline is the saved diary (or empty).
-  void _enter(_Mode mode, {required String title, required String body, required Day day}) {
+  void _enter(_Mode mode, {required String title, required String body, required Day day, required Mood? mood}) {
     _body?.dispose();
     _mode = mode;
     _day = day;
+    _mood = mood;
     _title.text = title;
     _body = controllerFor(body, readOnly: mode == _Mode.view);
     _watchTyping(_body!);
     _baseTitle = _saved?.title ?? '';
     _baseBody = _saved?.body ?? DiaryBody.empty;
     _baseDay = _saved?.day ?? widget.day;
+    _baseMood = _saved?.mood;
     _lastDraftSig = null;
     _draftTimer?.cancel();
     if (mode != _Mode.view) _draftTimer = Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft());
@@ -242,7 +250,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
         message: '要接著寫上次沒儲存的內容嗎？', confirm: '接著寫', cancel: '不要');
     if (!mounted) return;
     if (resume) {
-      _enter(_mode, title: draft.title, body: draft.body, day: Day.parse(draft.day));
+      _enter(_mode, title: draft.title, body: draft.body, day: Day.parse(draft.day), mood: Mood.tryParse(draft.mood));
     } else {
       await _store.deleteDraft(key);
     }
@@ -256,20 +264,20 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   bool get _hasUnsaved {
     if (!_editing || _body == null) return false;
     if (_mode == _Mode.create) {
-      return TextRules.clean(_title.text).isNotEmpty || DiaryBody.hasContent(_bodyNow);
+      return TextRules.clean(_title.text).isNotEmpty || DiaryBody.hasContent(_bodyNow) || _mood != null;
     }
-    return _title.text != _baseTitle || _bodyNow != _baseBody || _day != _baseDay;
+    return _title.text != _baseTitle || _bodyNow != _baseBody || _day != _baseDay || _mood != _baseMood;
   }
 
   Future<void> _writeDraft() async {
     if (!_editing || _body == null || _saving) return;
     final key = _draftKey;
     final body = _bodyNow;
-    final sig = '$_day|${_title.text}|$body';
+    final sig = '$_day|${_mood?.code}|${_title.text}|$body';
     if (sig == _lastDraftSig) return;
     _lastDraftSig = sig;
     if (_hasUnsaved) {
-      await _store.saveDraft(key: key, diaryId: _saved?.id, day: _day, title: _title.text, body: body);
+      await _store.saveDraft(key: key, diaryId: _saved?.id, day: _day, title: _title.text, body: body, mood: _mood);
     } else {
       await _store.deleteDraft(key);
     }
@@ -287,12 +295,12 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     _saving = true;
     try {
       final saved = await _store.save(
-        DiaryInput(id: _saved?.id, day: _day, title: _title.text, body: _bodyNow),
+        DiaryInput(id: _saved?.id, day: _day, title: _title.text, body: _bodyNow, mood: _mood),
         draftKey: _draftKey,
       );
       if (!mounted) return;
       _saved = saved;
-      _enter(_Mode.view, title: saved.title, body: saved.body, day: saved.day);
+      _enter(_Mode.view, title: saved.title, body: saved.body, day: saved.day, mood: saved.mood);
       toast(context, '已儲存');
       // Upload right away when cloud backup is on (does nothing otherwise).
       unawaited(ref.read(syncEngineProvider).syncNow());
@@ -320,7 +328,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     await _store.deleteDraft(_draftKey);
     if (!mounted) return;
     if (_mode == _Mode.edit) {
-      _enter(_Mode.view, title: _saved!.title, body: _saved!.body, day: _saved!.day);
+      _enter(_Mode.view, title: _saved!.title, body: _saved!.body, day: _saved!.day, mood: _saved!.mood);
     } else {
       Navigator.pop(context);
     }
@@ -328,7 +336,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
 
   Future<void> _startEdit() async {
     final saved = _saved!;
-    _enter(_Mode.edit, title: saved.title, body: saved.body, day: saved.day);
+    _enter(_Mode.edit, title: saved.title, body: saved.body, day: saved.day, mood: saved.mood);
     await _offerDraft(Store.editDraftKey(saved.id));
   }
 
@@ -474,19 +482,37 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     child: _editing
-                        ? TextField(
-                            controller: _title,
-                            maxLines: 1,
-                            maxLength: Limits.titleMaxChars,
-                            inputFormatters: [TextRules.blockControl],
-                            textInputAction: TextInputAction.next,
-                            onSubmitted: (_) => _focus.requestFocus(),
-                            style: weight(t.titleMedium!, 600),
-                            decoration: const InputDecoration(hintText: '標題', counterText: ''),
-                          )
+                        ? Row(children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _title,
+                                maxLines: 1,
+                                maxLength: Limits.titleMaxChars,
+                                inputFormatters: [TextRules.blockControl],
+                                textInputAction: TextInputAction.next,
+                                onSubmitted: (_) => _focus.requestFocus(),
+                                style: weight(t.titleMedium!, 600),
+                                decoration: const InputDecoration(hintText: '標題', counterText: ''),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            MoodPicker(mood: _mood, onChanged: (m) => setState(() => _mood = m)),
+                          ])
                         : Padding(
                             padding: const EdgeInsets.symmetric(vertical: 12),
-                            child: Text(_title.text, style: weight(t.titleMedium!.copyWith(fontSize: 18), 600)),
+                            child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+                              Expanded(
+                                child: Text(_title.text, style: weight(t.titleMedium!.copyWith(fontSize: 18), 600)),
+                              ),
+                              if (_mood != null) ...[
+                                const SizedBox(width: 8),
+                                Semantics(
+                                  label: '心情：${moodLabel(_mood)}',
+                                  excludeSemantics: true,
+                                  child: MoodTag(mood: _mood),
+                                ),
+                              ],
+                            ]),
                           ),
                   ),
                   Expanded(

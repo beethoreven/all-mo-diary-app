@@ -6,6 +6,8 @@ import 'package:archive/archive_io.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
+import 'package:allmodiary/domain/mood.dart';
+import 'package:allmodiary/services/api_client.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/sync_engine.dart';
@@ -26,12 +28,37 @@ class _MemoryStorage implements AuthStorage {
   Future<void> write(String key, String? value) async => value == null ? values.remove(key) : values[key] = value;
 }
 
+/// Stands in for the server's conversion: what router-backend's export_formats does for these
+/// versions (1→2 nothing, 2→3 a null mood after the body), or the error it was told to give.
+class _FakeApi extends ApiClient {
+  _FakeApi() : super(baseUrl: 'https://test.invalid');
+
+  final sent = <Map<String, Object?>>[];
+  Object? error;
+
+  @override
+  Future<Map<String, dynamic>> convert(Map<String, Object?> dataJson) async {
+    sent.add(jsonDecode(jsonEncode(dataJson)) as Map<String, Object?>);
+    if (error != null) throw error!;
+    final diaries = [
+      for (final d in (dataJson['diaries']! as List).cast<Map>())
+        {for (final e in d.entries) ...{e.key: e.value, if (e.key == 'body') 'mood': null}},
+    ];
+    return {
+      'format_version': ExportService.formatVersion,
+      'data': {...dataJson, 'format_version': ExportService.formatVersion, 'diaries': diaries},
+      'missing': const [],
+    };
+  }
+}
+
 class _Phone {
-  _Phone(this.store, this.export, this.dir);
+  _Phone(this.store, this.export, this.dir, this.api);
 
   final Store store;
   final ExportService export;
   final Directory dir;
+  final _FakeApi api;
 
   static Future<_Phone> create(FakeCloud cloud) async {
     final dir = Directory.systemTemp.createTempSync('amd_export_');
@@ -43,7 +70,9 @@ class _Phone {
     await auth.init();
     FakeCloud factory({required bool interactive}) => cloud;
     final sync = SyncEngine(store: store, auth: auth, cloud: factory);
-    return _Phone(store, ExportService(store: store, sync: sync, appVersion: () => '0.1.0', cloud: factory), dir);
+    final api = _FakeApi();
+    return _Phone(
+        store, ExportService(store: store, sync: sync, appVersion: () => '0.1.0', cloud: factory, api: api), dir, api);
   }
 
   Future<void> dispose() async {
@@ -105,6 +134,19 @@ void main() {
     expect(await b.store.getSetting(Keys.userName), '小明');
   });
 
+  test('the mood goes along in an export; files from before moods import with none', () async {
+    await a.store.save(DiaryInput(day: day, title: '有心情', body: DiaryBody.empty, mood: Mood.calm));
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '沒心情', body: DiaryBody.empty));
+    final data = await a.export.buildData();
+    final rows = (data['diaries']! as List).cast<Map>();
+    expect(rows.map((r) => r['mood']), ['calm', null]);
+
+    final opened = await b.export.open(await exportFrom(a), Directory('${b.dir.path}/tmp'));
+    await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+    expect((await b.store.diaryOn(day))!.mood, Mood.calm);
+    expect((await b.store.diaryOn(day.addDays(1)))!.mood, isNull);
+  });
+
   test('videos are exported and imported with their covers', () async {
     const ref = VideoRef(id: 'video-1', coverId: 'cover-1', width: 10, height: 10, durationMs: 4000);
     final video = a.store.videoFile(ref.id), cover = a.store.imageFile(ref.coverId);
@@ -122,7 +164,7 @@ void main() {
 
     final file = await exportFrom(a);
     final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'));
-    expect(opened.data['format_version'], 2);
+    expect(opened.data['format_version'], ExportService.formatVersion);
     final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
     expect((result.added, result.images, result.videos), (1, 1, 1));
     expect(await b.store.videoFile(ref.id).readAsBytes(), List.generate(200000, (i) => i % 199));
@@ -178,10 +220,89 @@ void main() {
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('帳號'))));
   });
 
+  group('files in an older format', () {
+    const uuid = '6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a71';
+    File oldPackage(int version, {String? name}) {
+      final bytes = utf8.encode(jsonEncode({
+        'format_version': version,
+        'user_name': '小明',
+        'diaries': [
+          {'id': uuid, 'day': '$day', 'title': '舊的', 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+        ],
+      }));
+      final archive = Archive()
+        ..addFile(ArchiveFile('data.json', bytes.length, bytes))
+        ..addFile(ArchiveFile('images/i-old.jpg', 3, [1, 2, 3]));
+      return File('${b.dir.path}/${name ?? 'old$version.zip'}')..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    test('are converted by the server before importing; only data.json is sent', () async {
+      for (final version in [1, 2]) {
+        final opened = await b.export.open(oldPackage(version), Directory('${b.dir.path}/tmp$version'));
+        expect(opened.data['format_version'], ExportService.formatVersion);
+        expect(((opened.data['diaries']! as List).single as Map)['mood'], isNull);
+      }
+      expect(b.api.sent.map((d) => d['format_version']), [1, 2]);
+      expect(b.api.sent.every((d) => d.keys.toSet().containsAll({'format_version', 'user_name', 'diaries'}) && d.length == 3),
+          isTrue, reason: 'data.json only: images and videos never go to the server');
+      final opened = await b.export.open(oldPackage(2, name: 'again.zip'), Directory('${b.dir.path}/tmp3'));
+      await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+      final d = (await b.store.diaryOn(day))!;
+      expect((d.title, d.mood), ('舊的', null));
+    });
+
+    test('a file in the current format is not sent', () async {
+      await a.store.save(DiaryInput(day: day, title: '新的', body: DiaryBody.empty, mood: Mood.nervous));
+      final opened = await b.export.open(await exportFrom(a), Directory('${b.dir.path}/tmp'));
+      await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+      expect(b.api.sent, isEmpty);
+      expect((await b.store.diaryOn(day))!.mood, Mood.nervous);
+    });
+
+    test('what the server refuses becomes a sentence for the user', () async {
+      Future<void> expectSays(Object error, String words) async {
+        b.api.error = error;
+        await expectLater(b.export.open(oldPackage(2), Directory('${b.dir.path}/tmp')),
+            throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains(words))));
+      }
+
+      await expectSays(const ApiError(429, 'daily_limit', '今天的轉換次數已經用完'), '明天再試');
+      await expectSays(const ApiError(422, 'invalid_file', '檔案內容不符合格式'), '不符合格式');
+      await expectSays(const ApiError(0, 'network', '無法連線到伺服器，請確認網路後再試'), '無法連線');
+      await expectSays(const NotSignedIn(), '登入');
+      expect(await b.store.diaryOn(day), isNull);
+    });
+  });
+
+  test('the export matches the format the server checks (its sample of format 3 is test/fixtures/export_v3.json)',
+      () async {
+    final sample = (jsonDecode(File('test/fixtures/export_v3.json').readAsStringSync()) as Map).cast<String, Object?>();
+    expect(sample['format_version'], ExportService.formatVersion);
+    final bytes = utf8.encode(jsonEncode(sample));
+    final archive = Archive()..addFile(ArchiveFile('data.json', bytes.length, bytes));
+    final pkg = File('${b.dir.path}/sample.zip')..writeAsBytesSync(ZipEncoder().encode(archive));
+    final opened = await b.export.open(pkg, Directory('${b.dir.path}/tmp'));
+    await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+    expect(b.api.sent, isEmpty);
+    final diaries = (sample['diaries']! as List).cast<Map>();
+    for (final d in diaries) {
+      final mine = (await b.store.diaryOn(Day.parse(d['day'] as String)))!;
+      expect((mine.id, mine.title, mine.mood?.code), (d['id'], d['title'], d['mood']));
+    }
+
+    // Exporting them again writes the same fields, in the same order.
+    final data = await b.export.buildData();
+    expect(data.keys.toList(), sample.keys.toList());
+    for (final (i, d) in (data['diaries']! as List).cast<Map>().indexed) {
+      expect(d.keys.toList(), diaries[i].keys.toList());
+      expect(d, diaries[i]);
+    }
+  });
+
   group('several files at once', () {
     File package(String name, Map<String, Object?> diary) {
       final bytes = utf8.encode(jsonEncode({
-        'format_version': 2,
+        'format_version': ExportService.formatVersion,
         'user_name': null,
         'diaries': [diary],
       }));
@@ -295,7 +416,7 @@ void main() {
           ],
         };
     final pkg = zipOf('pkg.zip', {
-      'data.json': utf8.encode(jsonEncode(data(2))),
+      'data.json': utf8.encode(jsonEncode(data(ExportService.formatVersion))),
       'images/i-pkg.jpg': [1, 2, 3],
       'images/c-pkg.jpg': [4, 5],
       'videos/v-pkg.mp4': List.generate(5000, (i) => i % 251),
@@ -311,7 +432,7 @@ void main() {
     final notOurs = zipOf('photos.zip', {'a.jpg': [1, 2]});
     await expectLater(b.export.open(notOurs, Directory('${b.dir.path}/tmp2')),
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('不是'))));
-    final newer = zipOf('newer.zip', {'data.json': utf8.encode(jsonEncode(data(3)))});
+    final newer = zipOf('newer.zip', {'data.json': utf8.encode(jsonEncode(data(ExportService.formatVersion + 1)))});
     await expectLater(b.export.open(newer, Directory('${b.dir.path}/tmp3')),
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('更新'))));
   });

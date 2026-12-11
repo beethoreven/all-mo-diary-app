@@ -10,9 +10,11 @@ import '../../state/providers.dart';
 import '../editor/diary_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mood.dart';
 
 /// Tab 1: the calendar. Month header, swipe left/right to change month.
-/// A day with a diary shows a blue dot and 「日記」; tapping an empty day opens a new diary,
+/// A day with a diary shows a dot: the mood's colour and word, or a plain blue dot when no mood is
+/// chosen. Tapping an empty day opens a new diary,
 /// tapping a day with a diary opens it for viewing.
 class CalendarTab extends ConsumerStatefulWidget {
   const CalendarTab({super.key});
@@ -276,7 +278,11 @@ class _DayCell extends StatelessWidget {
     final t = Theme.of(context).textTheme;
     return Semantics(
       button: true,
-      label: '${day.label}${diary == null ? '，沒有日記' : '，有日記'}',
+      label: '${day.label}${switch (diary) {
+        null => '，沒有日記',
+        Diary(mood: null) => '，有日記',
+        Diary(:final mood?) => '，有日記，心情${mood.label}',
+      }}',
       excludeSemantics: true,
       child: InkWell(
         onTap: onTap,
@@ -305,17 +311,14 @@ class _DayCell extends StatelessWidget {
                     // Shrinks instead of overflowing on small screens or large system font sizes.
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(color: c.diaryDot, shape: BoxShape.circle),
-                          ),
-                          const SizedBox(width: 3),
-                          Text('日記', style: t.labelSmall!.copyWith(fontSize: 11, color: c.text)),
-                        ],
+                      // No mood: the dot with two full-width spaces in place of the word, so it sits
+                      // exactly where a mood's dot does.
+                      child: MoodTag(
+                        mood: diary!.mood,
+                        label: diary!.mood == null ? '　　' : null,
+                        dotSize: 7,
+                        gap: 3,
+                        style: t.labelSmall!.copyWith(fontSize: 11, color: c.text),
                       ),
                     ),
                   ),

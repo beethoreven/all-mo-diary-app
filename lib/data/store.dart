@@ -7,6 +7,7 @@ import '../core/text.dart';
 import '../core/text.dart' as text_rules show newId;
 import '../core/time.dart';
 import '../domain/diary.dart';
+import '../domain/mood.dart';
 import '../domain/search.dart';
 import 'database.dart';
 
@@ -76,6 +77,7 @@ class Store {
         title: r.title,
         body: r.body,
         bodyPlain: r.bodyPlain,
+        mood: Mood.tryParse(r.mood),
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
       );
@@ -126,6 +128,7 @@ class Store {
               title: title,
               body: input.body,
               bodyPlain: plain,
+              mood: Value(input.mood?.code),
               createdAt: now,
               updatedAt: now,
             ));
@@ -136,6 +139,7 @@ class Store {
             title: Value(title),
             body: Value(input.body),
             bodyPlain: Value(plain),
+            mood: Value(input.mood?.code),
             updatedAt: Value(now),
             dirty: const Value(true),
           ),
@@ -160,11 +164,12 @@ class Store {
       deleted: const Value(true),
       dirty: const Value(true),
       updatedAt: Value(TimeRules.nowMs()),
-      // The tombstone syncs to Drive: it keeps only the id and day, never the title or text
+      // The tombstone syncs to Drive: it keeps only the id and day, never the title, text or mood
       // (privacy policy: deleting a diary deletes it from the user's Drive too).
       title: const Value(''),
       body: const Value(DiaryBody.empty),
       bodyPlain: const Value(''),
+      mood: const Value(null),
     ));
     await deleteDraft('edit:$id');
   }
@@ -175,13 +180,15 @@ class Store {
 
   static String editDraftKey(String diaryId) => 'edit:$diaryId';
 
-  Future<void> saveDraft({required String key, String? diaryId, required Day day, required String title, required String body}) =>
+  Future<void> saveDraft(
+          {required String key, String? diaryId, required Day day, required String title, required String body, Mood? mood}) =>
       db.into(db.drafts).insertOnConflictUpdate(DraftsCompanion.insert(
             key: key,
             diaryId: Value(diaryId),
             day: day.toString(),
             title: title,
             body: body,
+            mood: Value(mood?.code),
             updatedAt: TimeRules.nowMs(),
           ));
 
@@ -231,7 +238,9 @@ class Store {
             .getSingleOrNull();
         if (other != null) return false;
       }
-      await db.into(db.diaries).insertOnConflictUpdate(remote.copyWith(dirty: false));
+      // toCompanion(false): a row object leaves its null columns out of the update, so a mood taken
+      // away on the other phone would otherwise stay here.
+      await db.into(db.diaries).insertOnConflictUpdate(remote.copyWith(dirty: false).toCompanion(false));
       return true;
     });
   }

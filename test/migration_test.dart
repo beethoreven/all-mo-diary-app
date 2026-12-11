@@ -1,6 +1,7 @@
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
+import 'package:allmodiary/domain/mood.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +22,12 @@ const _index = 'CREATE UNIQUE INDEX diaries_one_per_day ON diaries (day) WHERE d
 /// Schema version 2 (app 1.0.0): images only.
 const _imagesV2 =
     'CREATE TABLE "images" ("id" TEXT NOT NULL, "has_local" INTEGER NOT NULL DEFAULT 1 CHECK ("has_local" IN (0, 1)), '
+    '"cloud_file_id" TEXT NULL, "cloud_md5" TEXT NULL, "created_at" INTEGER NOT NULL, PRIMARY KEY ("id"))';
+
+/// Schema version 3: images and videos, before moods.
+const _mediaV3 =
+    'CREATE TABLE "media" ("id" TEXT NOT NULL, "kind" TEXT NOT NULL DEFAULT \'image\', '
+    '"has_local" INTEGER NOT NULL DEFAULT 1 CHECK ("has_local" IN (0, 1)), '
     '"cloud_file_id" TEXT NULL, "cloud_md5" TEXT NULL, "created_at" INTEGER NOT NULL, PRIMARY KEY ("id"))';
 
 void main() {
@@ -72,6 +79,27 @@ void main() {
     await store.addImage('i1');
     await store.addVideo('v1');
     expect((await store.mediaRows()).map((r) => r.kind).toSet(), {'image', 'video'});
+  });
+
+  test('a database from before moods keeps its diaries and drafts, with no mood, and can store moods', () async {
+    final store = open((raw) {
+      for (final sql in [_diaries, _drafts, _settings, _mediaV3, _index]) {
+        raw.execute(sql);
+      }
+      raw.execute("INSERT INTO diaries (id, day, title, body, body_plain, created_at, updated_at, deleted, dirty) "
+          "VALUES ('d1', '2026-11-10', '舊的', '[{\"insert\":\"\\n\"}]', '', 1, 2, 0, 0)");
+      raw.execute("INSERT INTO drafts (key, diary_id, day, title, body, updated_at) "
+          "VALUES ('edit:d1', 'd1', '2026-11-10', '草稿', '[{\"insert\":\"\\n\"}]', 3)");
+      raw.execute('PRAGMA user_version = 3');
+    });
+    addTearDown(store.db.close);
+    final old = await store.byId('d1');
+    expect((old!.title, old.mood), ('舊的', null));
+    expect((await store.draft('edit:d1'))!.mood, isNull);
+    expect((await store.allDiaryRows()).single.dirty, isFalse, reason: 'adding the column uploads nothing again');
+
+    final saved = await store.save(DiaryInput(id: 'd1', day: old.day, title: '舊的', body: old.body, mood: Mood.happy));
+    expect(saved.mood, Mood.happy);
   });
 
   test('a new install has the same tables', () async {

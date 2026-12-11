@@ -6,6 +6,7 @@ import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
+import 'package:allmodiary/domain/mood.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/drive_store.dart';
 import 'package:allmodiary/services/sync_engine.dart';
@@ -101,6 +102,22 @@ void main() {
     expect(await b.store.diaryOn(day), isNull, reason: 'a deletion is a tombstone, so it reaches the other phone');
     final tombstone = utf8.decode(cloud.files.values.singleWhere((f) => f.name.startsWith('amd_diary_')).bytes);
     expect(tombstone, isNot(contains('改過了')), reason: 'the copy left in Drive keeps no title or text');
+  });
+
+  test('the mood syncs, and so does taking it away', () async {
+    final d = await a.store.save(DiaryInput(day: day, title: '心情', body: DiaryBody.empty, mood: Mood.angry));
+    await a.sync.setDiariesOn(true);
+    final json = jsonDecode(utf8.decode(cloud.files.values.singleWhere((f) => f.name.startsWith('amd_diary_')).bytes));
+    expect((json['v'], json['mood']), (1, 'angry'), reason: 'same format version, so older apps still read it');
+    await b.sync.setDiariesOn(true);
+    expect((await b.store.diaryOn(day))!.mood, Mood.angry);
+
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '心情', body: DiaryBody.empty));
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect((await a.store.diaryOn(day))!.mood, isNull);
+    final again = jsonDecode(utf8.decode(cloud.files.values.singleWhere((f) => f.name.startsWith('amd_diary_')).bytes));
+    expect((again as Map).containsKey('mood'), isFalse);
   });
 
   test('the user name syncs, newer wins', () async {

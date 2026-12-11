@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../core/time.dart';
+import 'mood.dart';
 
 /// A saved diary.
 class Diary {
@@ -10,6 +11,7 @@ class Diary {
     required this.title,
     required this.body,
     required this.bodyPlain,
+    this.mood,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -21,13 +23,16 @@ class Diary {
   /// Quill Delta JSON (see [DiaryBody]).
   final String body;
   final String bodyPlain;
+
+  /// null when none is chosen.
+  final Mood? mood;
   final int createdAt;
   final int updatedAt;
 }
 
 /// What the editor hands to the store when saving.
 class DiaryInput {
-  const DiaryInput({this.id, required this.day, required this.title, required this.body});
+  const DiaryInput({this.id, required this.day, required this.title, required this.body, this.mood});
 
   /// null for a new diary.
   final String? id;
@@ -36,6 +41,9 @@ class DiaryInput {
 
   /// Quill Delta JSON.
   final String body;
+
+  /// null when none is chosen.
+  final Mood? mood;
 }
 
 /// The kinds of file a diary can embed. Ids are unique across kinds.

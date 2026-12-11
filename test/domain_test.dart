@@ -10,6 +10,7 @@ import 'package:allmodiary/domain/trim.dart';
 import 'package:allmodiary/services/image_service.dart';
 import 'package:allmodiary/services/video_service.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:allmodiary/domain/mood.dart';
 
 Diary diary(String day, String title, String plain) => Diary(
       id: day,
@@ -221,5 +222,15 @@ void main() {
       w = TrimWindow.initial(10 * minute).withEnd(99 * minute);
       expect((w.startMs, w.endMs), (8 * minute, 10 * minute));
     });
+  });
+
+  test('mood codes: known ones parse, anything else is no mood', () {
+    for (final m in Mood.values) {
+      expect(Mood.tryParse(m.code), m);
+    }
+    expect(Mood.tryParse(null), isNull);
+    expect(Mood.tryParse('sleepy'), isNull);
+    expect(Mood.tryParse(3), isNull);
+    expect(Mood.values.map((m) => m.label), ['平靜', '開心', '憤怒', '憂鬱', '難受', '緊張']);
   });
 }

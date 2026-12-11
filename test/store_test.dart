@@ -5,6 +5,7 @@ import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
+import 'package:allmodiary/domain/mood.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -144,5 +145,24 @@ void main() {
     expect(f.existsSync(), isTrue);
     await store.delete(d.id);
     expect(f.existsSync(), isFalse);
+  });
+
+  test('the mood is saved, changed, taken away, and kept in drafts; a tombstone keeps none', () async {
+    final d = await store.save(DiaryInput(day: nov10, title: 'A', body: DiaryBody.empty, mood: Mood.happy));
+    expect(d.mood, Mood.happy);
+    expect((await store.diaryOn(nov10))!.mood, Mood.happy);
+    expect((await store.save(DiaryInput(id: d.id, day: nov10, title: 'A', body: DiaryBody.empty, mood: Mood.upset))).mood,
+        Mood.upset);
+    expect((await store.save(DiaryInput(id: d.id, day: nov10, title: 'A', body: DiaryBody.empty))).mood, isNull);
+    expect((await store.save(input(nov11, 'B'))).mood, isNull, reason: 'no mood unless one is chosen');
+
+    final key = Store.editDraftKey(d.id);
+    await store.saveDraft(key: key, diaryId: d.id, day: nov10, title: 'A', body: DiaryBody.empty, mood: Mood.gloomy);
+    expect(Mood.tryParse((await store.draft(key))!.mood), Mood.gloomy);
+
+    await store.save(DiaryInput(id: d.id, day: nov10, title: 'A', body: DiaryBody.empty, mood: Mood.calm));
+    await store.delete(d.id);
+    final row = (await store.allDiaryRows()).singleWhere((r) => r.id == d.id);
+    expect(row.mood, isNull);
   });
 }
