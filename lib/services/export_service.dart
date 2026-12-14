@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import '../core/constants.dart';
 import '../core/files.dart';
 import '../core/log.dart';
+import '../core/parallel.dart';
 import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
@@ -116,6 +117,10 @@ class ExportService {
 
   static const folder = ['全心日記'];
 
+  /// How many images come down at the same time. An image is a few hundred KB: one after another, most of the
+  /// time goes to waiting for Drive's answers, and a library of thousands takes an hour.
+  static const imagesAtOnce = 6;
+
   /// The format of data.json, counted apart from the app version. An app refuses a newer file and asks
   /// for an update; an older file is converted by the server, one version at a time
   /// (router-backend apps/all_mo_diary/export_formats/, whose samples/v3.json this export matches).
@@ -213,15 +218,20 @@ class ExportService {
         videos.addAll(DiaryBody.videoIds(body));
       }
       var packed = 0;
-      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed:
-      // the phone never holds more than one of them for the export, and none once it is over.
+      void tell() => _tell(1, '整理圖片與影片 $packed／${images.length + videos.length}');
+      final inTurn = OneAtATime();
+      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed: the
+      // phone never holds more of them for the export than come down at the same time, and none once it is over.
       Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
         final what = kind == MediaKind.video ? '影片' : '圖片';
-        final at = '整理圖片與影片 ${++packed}／${images.length + videos.length}';
-        _tell(1, at);
-        switch (await sync.withFile(id, kind, tmpDir, (file) => encoder.addFile(file, name, level),
+        // ★ They arrive side by side, but go into the zip one after another: two at once would write into
+        //   each other.
+        switch (await sync.withFile(id, kind, tmpDir, (file) => inTurn(() => encoder.addFile(file, name, level)),
             onProgress: kind == MediaKind.video
-                ? (got, total) => _tell(1, '$at，正在下載影片 ${total == null ? '${_mb(got)} MB' : _of(got, total)}')
+                ? (got, total) => _tell(
+                    1,
+                    '整理圖片與影片 $packed／${images.length + videos.length}，'
+                    '正在下載影片 ${total == null ? '${_mb(got)} MB' : _of(got, total)}')
                 : null)) {
           case Fetched.ok:
             break;
@@ -234,10 +244,13 @@ class ExportService {
           case Fetched.signedOut || Fetched.noPermission || Fetched.unreachable:
             throw ExportProblem('有$what只在雲端、現在下載不到，請確認網路後再試');
         }
+        packed++;
+        tell();
       }
-      for (final id in images) {
-        await pack(id, MediaKind.image, 'images/$id.jpg');
-      }
+
+      tell();
+      await together(images.toList(), imagesAtOnce, (id) => pack(id, MediaKind.image, 'images/$id.jpg'));
+      // One at a time: a video fills the connection by itself, and takes the phone's room.
       for (final id in videos) {
         // Stored, not compressed again: an MP4 is already compressed, and deflating tens of
         // megabytes per video would only make the export slower.

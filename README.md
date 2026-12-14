@@ -44,7 +44,7 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 
 匯出把所有日記、圖片、影片打包成一個檔案放到使用者的雲端硬碟，整份用 AES-256-GCM 加密：每 1 MiB 一段個別加密，換掉、調換或截掉任何一段都解不開。金鑰放在 App 專用的雲端區域，我們拿不到，所以只有同一個 Google 帳號能匯入。檔名不帶個人資訊。
 
-大檔（匯出檔、影片）分段上傳，不限總共多久，只限多久完全沒有進度。連線斷掉或手機換了網路時，先問雲端收到哪裡，再用新的連線從那裡接著傳（`lib/services/resumable_upload.dart`）。Google 套件內建的分段上傳只在伺服器回錯誤時重試，連線斷掉就整個失敗，所以不用它。匯出與匯入期間螢幕不會自動關閉，因為有些手機在關螢幕後會讓 App 停住；匯出頁會顯示目前是第幾步、做到多少。
+大檔（匯出檔、影片）分段上傳，不限總共多久，只限多久完全沒有進度。連線斷掉或手機換了網路時，先問雲端收到哪裡，再用新的連線從那裡接著傳（`lib/services/resumable_upload.dart`）。Google 套件內建的分段上傳只在伺服器回錯誤時重試，連線斷掉就整個失敗，所以不用它。匯出與匯入期間螢幕不會自動關閉，因為有些手機在關螢幕後會讓 App 停住；匯出頁會顯示目前是第幾步、做到多少。只在雲端的圖片一次下載 6 張，再依序放進匯出檔；影片一次一支。
 
 匯出、匯入、從雲端取回與大量上傳時，App 會開一個前景服務（`WorkService.kt`、`lib/services/work_notice.dart`），切到別的 App 或關螢幕也能做完；沒有它，手機很快就會停掉 App 的網路。Android 要求這種服務顯示通知，所以使用者自己開始的工作會先問通知權限，不允許也照樣做完。從最近使用滑掉 App，或 Android 15 起一天超過 6 小時，工作就會停。
 
@@ -60,7 +60,7 @@ App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 �
 
 - **選進來的檔案**：Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本。使用者自己的檔案不動。
 - **已經在雲端的圖片與影片**（剛上傳的，或下載來看的）：7 天沒看就刪，但每一個都先問過雲端還有沒有。雲端已經沒有的話，手機上這一份就是最後一份，會改回手機的正本並重新上傳。問不到雲端時（沒有網路、沒有登入、登入的是別的帳號）先留著，問得到時再刪。日記刪掉，或圖片從日記拿掉，也會刪；還沒上傳的最多再留 7 天（原因見上面）。
-- **匯出與匯入的工作檔**：做完就刪。匯出時，只在雲端的圖片與影片一次下載一個，裝進匯出檔就刪。
+- **匯出與匯入的工作檔**：做完就刪。匯出時從雲端下載的圖片與影片，裝進匯出檔就刪。
 - **做到一半 App 被關掉留下的檔案**：下次打開 App 時刪，下載與轉檔的半成品要超過 1 小時沒有動。
 - **使用記錄與當機內容**：7 天。
 
@@ -208,7 +208,7 @@ The app uses the backend for four things only: a once-a-day check (forced-update
 
 Export packs every diary, image and video into one file in the user's Drive, encrypted with AES-256-GCM in 1 MiB segments: replacing, reordering or cutting off any segment makes it undecryptable. The key lives in the app's hidden Drive area, out of our reach, so only the same Google account can import the file. The file name carries no personal information.
 
-Large files (an export, a video) go up in pieces. There is no limit on how long that takes, only on how long nothing moves. When the connection breaks or the phone changes networks, the app asks Drive how much it has and sends the rest over a new connection (`lib/services/resumable_upload.dart`). The resumable upload of Google's library isn't used: it only tries again when the server answers with an error, and a broken connection ends it. The screen stays on during an export or import, because some phones stop an app once the screen goes off; the export page shows which step it is on and how far it is.
+Large files (an export, a video) go up in pieces. There is no limit on how long that takes, only on how long nothing moves. When the connection breaks or the phone changes networks, the app asks Drive how much it has and sends the rest over a new connection (`lib/services/resumable_upload.dart`). The resumable upload of Google's library isn't used: it only tries again when the server answers with an error, and a broken connection ends it. The screen stays on during an export or import, because some phones stop an app once the screen goes off; the export page shows which step it is on and how far it is. Images that are only in the cloud come down six at a time and go into the file one after another; videos come one at a time.
 
 While it exports, imports, gets diaries back from the cloud or uploads a lot, the app runs a foreground service (`WorkService.kt`, `lib/services/work_notice.dart`), so the work finishes with another app in front or the screen off; without it the phone soon cuts the app's network. Android wants a notification for such a service, so the user is asked for that permission when they start such work themselves; without it the work finishes all the same. Swiping the app away from the recent apps ends the work, and so do more than six hours a day from Android 15 on.
 
@@ -224,7 +224,7 @@ The app itself deletes every kind of temporary file it leaves on the phone, afte
 
 - **Picked files**: Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. For a file being imported and for the original of a picture added to a diary, that copy is removed as soon as it has been read. The user's own files are untouched.
 - **Images and videos that are in the cloud** (just uploaded, or downloaded to be looked at): gone after 7 days without being looked at, but Drive is asked first whether it still has each one. When it doesn't, the phone holds the last copy: it becomes the phone's own again and uploads. While Drive can't be asked (offline, signed out, another account) the file stays until it can. They also go when the diary is deleted or the image is taken out of it; one not uploaded yet may stay up to 7 more days (see above).
-- **Working files of an export or import**: gone when it is over. An export downloads what is only in the cloud one file at a time, and deletes each once it is packed.
+- **Working files of an export or import**: gone when it is over. What an export downloads from the cloud is deleted once it is packed.
 - **What is left when the app is closed half-way**: deleted the next time the app is opened; a half-finished download or video only after an hour without a change.
 - **The usage log and crash texts**: 7 days.
 

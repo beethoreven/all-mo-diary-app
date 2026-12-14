@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import '../core/constants.dart';
 import '../core/files.dart';
 import '../core/log.dart';
+import '../core/parallel.dart';
 import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
@@ -685,7 +686,7 @@ class SyncEngine extends ChangeNotifier {
     if (due.isEmpty) return;
     final used = await store.mediaInUse();
     var kept = 0;
-    await _together(due, imageUploadsAtOnce, (file) async {
+    await together(due, imageUploadsAtOnce, (file) async {
       final (id, kind) = file;
       try {
         final needless = !used.containsKey(id) || await _cloudCopy(cloud, id, kind) != null;
@@ -732,7 +733,7 @@ class SyncEngine extends ChangeNotifier {
         if (free) toFree.add(row);
       }
     }
-    await _together(toFree, imageUploadsAtOnce, (row) async {
+    await together(toFree, imageUploadsAtOnce, (row) async {
       try {
         if (!await _freeIfInCloud(cloud, row)) toUpload[MediaKind.of(row.kind)]!.add(row);
       } on CloudError catch (e) {
@@ -762,7 +763,7 @@ class SyncEngine extends ChangeNotifier {
         final rows = toUpload[kind]!;
         if (rows.isEmpty || hold) continue;
         final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
-        await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
+        await together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
           try {
             if (await _upload(cloud, folder, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
             gone++;
@@ -797,28 +798,6 @@ class SyncEngine extends ChangeNotifier {
 
   /// How many images go up at the same time.
   static const imageUploadsAtOnce = 4;
-
-  /// Runs [run] over [items], at most [atOnce] at a time. After a failure nothing new starts; the
-  /// ones in flight finish (each upload frees the phone's copy only after its own check), then
-  /// the first failure is thrown, as it would be one at a time.
-  static Future<void> _together<T>(List<T> items, int atOnce, Future<void> Function(T item) run) async {
-    var next = 0;
-    (Object, StackTrace)? failure;
-    Future<void> worker() async {
-      while (failure == null && next < items.length) {
-        final item = items[next++];
-        try {
-          await run(item);
-        } catch (e, st) {
-          failure ??= (e, st);
-        }
-      }
-    }
-
-    await Future.wait([for (var i = 0; i < atOnce && i < items.length; i++) worker()]);
-    final failed = failure;
-    if (failed != null) Error.throwWithStackTrace(failed.$1, failed.$2);
-  }
 
   /// The file's MD5, read in pieces: a video is tens of megabytes.
   static Future<String> _md5Of(File file) async => (await md5.bind(file.openRead()).first).toString();

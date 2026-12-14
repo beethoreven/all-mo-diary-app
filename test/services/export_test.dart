@@ -207,6 +207,34 @@ void main() {
     expect(tries, 3);
   });
 
+  test('images only in the cloud come down several at a time, and each ends up whole in the file', () async {
+    final ids = [for (var i = 0; i < 20; i++) Store.newId()];
+    for (final (i, id) in ids.indexed) {
+      cloud.files['i$i'] = FakeEntry('$id.jpg', List.filled(500 + i, i), {}, appData: false);
+    }
+    await a.store.save(DiaryInput(
+        day: day,
+        title: '很多圖',
+        body: jsonEncode([
+          for (final id in ids) {'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}},
+          {'insert': '\n'},
+        ])));
+    var now = 0, most = 0;
+    cloud.beforeDownload = (_) async {
+      if (++now > most) most = now;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      now--;
+    };
+    final file = await exportFrom(a);
+    expect(most, ExportService.imagesAtOnce);
+    cloud.beforeDownload = null;
+    final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'));
+    await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+    for (final (i, id) in ids.indexed) {
+      expect(await b.store.imageFile(id).readAsBytes(), List.filled(500 + i, i));
+    }
+  });
+
   test('the connection is gone for a while during an export: it waits, also before the upload', () async {
     final p = await _Phone.create(cloud, patience: const Duration(seconds: 30));
     addTearDown(p.dispose);
