@@ -30,6 +30,18 @@ class InputProblem implements Exception {
   String toString() => message;
 }
 
+/// What became of a diary that came from the cloud (Store.applyRemote).
+enum Applied {
+  done,
+
+  /// Changed here meanwhile: the next pass looks at it again.
+  changedHere,
+
+  /// Another live diary has that day already. Two phones writing the same day isn't handled yet: nothing
+  /// is overwritten, and the cloud's stays as it is.
+  dayTaken,
+}
+
 /// All reads and writes of local data go through here.
 class Store {
   Store(this.db, {required this.imagesDir, Directory? videosDir, Directory? cacheDir, Directory? videoCacheDir})
@@ -142,7 +154,7 @@ class Store {
             body: Value(input.body),
             bodyPlain: Value(plain),
             mood: Value(input.mood?.code),
-            updatedAt: Value(now),
+            updatedAt: Value(await _laterThan(id, now)),
             dirty: const Value(true),
           ),
         );
@@ -152,6 +164,13 @@ class Store {
     });
     await _tidyUp();
     return (await (db.select(db.diaries)..where((t) => t.id.equals(id))).map(_diary).getSingle());
+  }
+
+  /// [now], or just after the version it replaces: that may come from a phone whose clock is ahead, and a
+  /// change made here would then count as the older one and be replaced by the next sync.
+  Future<int> _laterThan(String id, int now) async {
+    final before = (await (db.select(db.diaries)..where((t) => t.id.equals(id))).getSingleOrNull())?.updatedAt ?? 0;
+    return now > before ? now : before + 1;
   }
 
   /// Deletes a diary: marks it deleted (kept as a tombstone for sync) and removes its images and videos.
@@ -174,10 +193,11 @@ class Store {
 
   /// Marks a diary deleted and drops its draft, nothing else (the caller cleans up images and videos).
   Future<void> tombstone(String id) async {
+    final now = await _laterThan(id, TimeRules.nowMs());
     await (db.update(db.diaries)..where((t) => t.id.equals(id))).write(DiariesCompanion(
       deleted: const Value(true),
       dirty: const Value(true),
-      updatedAt: Value(TimeRules.nowMs()),
+      updatedAt: Value(now),
       // The tombstone syncs to Drive: it keeps only the id and day, never the title, text or mood
       // (privacy policy: deleting a diary deletes it from the user's Drive too).
       title: const Value(''),
@@ -242,20 +262,37 @@ class Store {
   /// Marks every diary as needing upload (sync turned on, or now syncing to a different account).
   Future<void> markAllDirty() => db.update(db.diaries).write(const DiariesCompanion(dirty: Value(true)));
 
-  /// Applies a diary that came from the cloud (newer than ours). Returns false when it was skipped
-  /// because another live diary already has that day (two phones writing the same day isn't
-  /// handled yet; nothing is overwritten, the cloud copy stays as it is).
-  Future<bool> applyRemote(DiaryRow remote) async {
+  /// A diary as it is now, to be uploaded. What it uses counts as seen in the cloud from here on
+  /// ([syncedMedia]).
+  ///
+  /// ★ Read and noted in one: between the two the diary could be saved without an image, and the image
+  ///   deleted ([cleanupMedia]), while this text goes to the cloud naming it.
+  Future<DiaryRow> takeForUpload(String id) => db.transaction(() async {
+        final row = await (db.select(db.diaries)..where((t) => t.id.equals(id))).getSingle();
+        await noteSynced(DiaryBody.mediaIds(row.body));
+        return row;
+      });
+
+  /// Applies a diary that came from the cloud, unless the one here is newer by now or changed here.
+  ///
+  /// ★ Asked in the same transaction that writes it: downloading took a while, and the user may have saved
+  ///   the diary meanwhile. What was just written must never be replaced by an older text.
+  Future<Applied> applyRemote(DiaryRow remote) async {
     return db.transaction(() async {
+      final mine = await (db.select(db.diaries)..where((t) => t.id.equals(remote.id))).getSingleOrNull();
+      if (mine != null && (mine.updatedAt > remote.updatedAt || mine.updatedAt == remote.updatedAt && mine.dirty)) {
+        return Applied.changedHere;
+      }
+      await noteSynced(DiaryBody.mediaIds(remote.body));
       if (!remote.deleted) {
         final other = await (_alive()..where((t) => t.day.equals(remote.day) & t.id.equals(remote.id).not()))
             .getSingleOrNull();
-        if (other != null) return false;
+        if (other != null) return Applied.dayTaken;
       }
       // toCompanion(false): a row object leaves its null columns out of the update, so a mood taken
       // away on the other phone would otherwise stay here.
       await db.into(db.diaries).insertOnConflictUpdate(remote.copyWith(dirty: false).toCompanion(false));
-      return true;
+      return Applied.done;
     });
   }
 
@@ -313,6 +350,41 @@ class Store {
     await setMediaLocal(id, false);
   }
 
+  /// The images and videos seen in a diary that is in the cloud, with since when they are unused here.
+  Future<Map<String, int?>> syncedMedia() async =>
+      {for (final r in await db.select(db.syncedMedia).get()) r.id: r.unusedAt};
+
+  Future<void> noteSynced(Iterable<String> ids) => db.batch((b) => b.insertAll(
+      db.syncedMedia, [for (final id in ids) SyncedMediaCompanion.insert(id: id)],
+      mode: InsertMode.insertOrIgnore));
+
+  /// Notes what the diaries that are up to date with the cloud use.
+  Future<void> noteAllSynced() async {
+    final rows = await (_alive()..where((t) => t.dirty.equals(false))).get();
+    final known = await syncedMedia();
+    await noteSynced({for (final r in rows) ...DiaryBody.mediaIds(r.body)}.difference(known.keys.toSet()));
+  }
+
+  /// Forgets one of them, or all (another account's Drive).
+  Future<void> forgetSynced([String? id]) {
+    final rows = db.delete(db.syncedMedia);
+    if (id != null) rows.where((t) => t.id.equals(id));
+    return rows.go();
+  }
+
+  /// Whether an image or video nothing here uses any more has to stay for now; see [Timing.onlyCopyKeep].
+  Future<bool> _onlyCopy(String id, Map<String, int?> synced) async {
+    if (!synced.containsKey(id) || (await mediaRow(id))?.cloudFileId != null) return false;
+    final now = DateTime.now().millisecondsSinceEpoch, since = synced[id];
+    // Later than now: the phone's clock was ahead then.
+    if (since != null && since <= now) return now - since <= Timing.onlyCopyKeep.inMilliseconds;
+    await _setUnusedAt(id, now);
+    return true;
+  }
+
+  Future<void> _setUnusedAt(String id, int? at) =>
+      (db.update(db.syncedMedia)..where((t) => t.id.equals(id))).write(SyncedMediaCompanion(unusedAt: Value(at)));
+
   Future<void> deleteMediaRow(String id) => (db.delete(db.media)..where((t) => t.id.equals(id))).go();
 
   /// The bodies of the live diaries and of the drafts.
@@ -363,8 +435,9 @@ class Store {
   }
 
   /// Deletes phone copies of images and videos no live diary or draft uses. Files touched in the last
-  /// minute are kept: the editor may hold a just-added one that isn't in a draft yet. Rows of files
-  /// that also have a cloud copy stay: the sync deletes the cloud copy, then the row.
+  /// minute are kept: the editor may hold a just-added one that isn't in a draft yet. So is, for a while,
+  /// the only copy of one whose diary is in the cloud ([Timing.onlyCopyKeep]). Rows of files that also
+  /// have a cloud copy stay: the sync clears the cloud copy, then the row.
   ///
   /// Files in the cache folder that nothing uses go too, however new they are.
   ///
@@ -394,6 +467,11 @@ class Store {
         for (final (id, file) in await _mediaIn(_cacheDir(kind), kind)) (id, kind, file),
     ];
     final keep = (await mediaInUse()).keys.toSet();
+    // With the diaries not synced no other phone's version can ask for a file again.
+    final synced = await getSetting('sync_diaries') == '1' ? await syncedMedia() : const <String, int?>{};
+    for (final MapEntry(key: id, value: unusedAt) in synced.entries) {
+      if (unusedAt != null && keep.contains(id)) await _setUnusedAt(id, null);
+    }
     for (final (kind, file, modified) in files) {
       try {
         if (file.path.endsWith('.part')) {
@@ -404,7 +482,8 @@ class Store {
         }
         final id = _idOf(file, kind);
         if (id == null || keep.contains(id)) continue;
-        if (modified.isAfter(cutoff)) continue;
+        // ★ Asked first: its time starts when it is found unused, not only once the file is old as well.
+        if (await _onlyCopy(id, synced) || modified.isAfter(cutoff)) continue;
         await file.delete();
         // ★ Whether the cloud has it is asked in the statement itself: an upload may be writing that into
         //   the row right now, and a row deleted after that would leave the cloud's copy there for good.

@@ -288,7 +288,7 @@ class DiaryRow extends DataClass implements Insertable<DiaryRow> {
   final int updatedAt;
   final bool deleted;
 
-  /// Changed since the last upload (for cloud sync later).
+  /// Changed since the last upload.
   final bool dirty;
   const DiaryRow({
     required this.id,
@@ -1456,6 +1456,9 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
   final String kind;
   final bool hasLocal;
   final String? cloudFileId;
+
+  /// What the cloud reported when the file went up, null when it reported nothing. ★ Nothing is decided
+  /// by it: the cloud is asked again before a phone's copy is deleted (SyncEngine._cloudCopy).
   final String? cloudMd5;
   final int createdAt;
   const MediaRow({
@@ -1689,6 +1692,225 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
   }
 }
 
+class $SyncedMediaTable extends SyncedMedia
+    with TableInfo<$SyncedMediaTable, SyncedMediaRow> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $SyncedMediaTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _unusedAtMeta = const VerificationMeta(
+    'unusedAt',
+  );
+  @override
+  late final GeneratedColumn<int> unusedAt = GeneratedColumn<int>(
+    'unused_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [id, unusedAt];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'synced_media';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<SyncedMediaRow> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('unused_at')) {
+      context.handle(
+        _unusedAtMeta,
+        unusedAt.isAcceptableOrUnknown(data['unused_at']!, _unusedAtMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  SyncedMediaRow map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return SyncedMediaRow(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}id'],
+      )!,
+      unusedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}unused_at'],
+      ),
+    );
+  }
+
+  @override
+  $SyncedMediaTable createAlias(String alias) {
+    return $SyncedMediaTable(attachedDatabase, alias);
+  }
+}
+
+class SyncedMediaRow extends DataClass implements Insertable<SyncedMediaRow> {
+  final String id;
+
+  /// Since when the phone's own file, which the cloud doesn't have, is used by nothing (ms); see
+  /// Timing.onlyCopyKeep.
+  final int? unusedAt;
+  const SyncedMediaRow({required this.id, this.unusedAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    if (!nullToAbsent || unusedAt != null) {
+      map['unused_at'] = Variable<int>(unusedAt);
+    }
+    return map;
+  }
+
+  SyncedMediaCompanion toCompanion(bool nullToAbsent) {
+    return SyncedMediaCompanion(
+      id: Value(id),
+      unusedAt: unusedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(unusedAt),
+    );
+  }
+
+  factory SyncedMediaRow.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return SyncedMediaRow(
+      id: serializer.fromJson<String>(json['id']),
+      unusedAt: serializer.fromJson<int?>(json['unusedAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'unusedAt': serializer.toJson<int?>(unusedAt),
+    };
+  }
+
+  SyncedMediaRow copyWith({
+    String? id,
+    Value<int?> unusedAt = const Value.absent(),
+  }) => SyncedMediaRow(
+    id: id ?? this.id,
+    unusedAt: unusedAt.present ? unusedAt.value : this.unusedAt,
+  );
+  SyncedMediaRow copyWithCompanion(SyncedMediaCompanion data) {
+    return SyncedMediaRow(
+      id: data.id.present ? data.id.value : this.id,
+      unusedAt: data.unusedAt.present ? data.unusedAt.value : this.unusedAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SyncedMediaRow(')
+          ..write('id: $id, ')
+          ..write('unusedAt: $unusedAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(id, unusedAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SyncedMediaRow &&
+          other.id == this.id &&
+          other.unusedAt == this.unusedAt);
+}
+
+class SyncedMediaCompanion extends UpdateCompanion<SyncedMediaRow> {
+  final Value<String> id;
+  final Value<int?> unusedAt;
+  final Value<int> rowid;
+  const SyncedMediaCompanion({
+    this.id = const Value.absent(),
+    this.unusedAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  SyncedMediaCompanion.insert({
+    required String id,
+    this.unusedAt = const Value.absent(),
+    this.rowid = const Value.absent(),
+  }) : id = Value(id);
+  static Insertable<SyncedMediaRow> custom({
+    Expression<String>? id,
+    Expression<int>? unusedAt,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (unusedAt != null) 'unused_at': unusedAt,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  SyncedMediaCompanion copyWith({
+    Value<String>? id,
+    Value<int?>? unusedAt,
+    Value<int>? rowid,
+  }) {
+    return SyncedMediaCompanion(
+      id: id ?? this.id,
+      unusedAt: unusedAt ?? this.unusedAt,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (unusedAt.present) {
+      map['unused_at'] = Variable<int>(unusedAt.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SyncedMediaCompanion(')
+          ..write('id: $id, ')
+          ..write('unusedAt: $unusedAt, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDb extends GeneratedDatabase {
   _$AppDb(QueryExecutor e) : super(e);
   $AppDbManager get managers => $AppDbManager(this);
@@ -1696,6 +1918,7 @@ abstract class _$AppDb extends GeneratedDatabase {
   late final $DraftsTable drafts = $DraftsTable(this);
   late final $SettingsTable settings = $SettingsTable(this);
   late final $MediaTable media = $MediaTable(this);
+  late final $SyncedMediaTable syncedMedia = $SyncedMediaTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -1705,6 +1928,7 @@ abstract class _$AppDb extends GeneratedDatabase {
     drafts,
     settings,
     media,
+    syncedMedia,
   ];
 }
 
@@ -2582,6 +2806,153 @@ typedef $$MediaTableProcessedTableManager =
       MediaRow,
       PrefetchHooks Function()
     >;
+typedef $$SyncedMediaTableCreateCompanionBuilder =
+    SyncedMediaCompanion Function({
+      required String id,
+      Value<int?> unusedAt,
+      Value<int> rowid,
+    });
+typedef $$SyncedMediaTableUpdateCompanionBuilder =
+    SyncedMediaCompanion Function({
+      Value<String> id,
+      Value<int?> unusedAt,
+      Value<int> rowid,
+    });
+
+class $$SyncedMediaTableFilterComposer
+    extends Composer<_$AppDb, $SyncedMediaTable> {
+  $$SyncedMediaTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get unusedAt => $composableBuilder(
+    column: $table.unusedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$SyncedMediaTableOrderingComposer
+    extends Composer<_$AppDb, $SyncedMediaTable> {
+  $$SyncedMediaTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get unusedAt => $composableBuilder(
+    column: $table.unusedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$SyncedMediaTableAnnotationComposer
+    extends Composer<_$AppDb, $SyncedMediaTable> {
+  $$SyncedMediaTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<int> get unusedAt =>
+      $composableBuilder(column: $table.unusedAt, builder: (column) => column);
+}
+
+class $$SyncedMediaTableTableManager
+    extends
+        RootTableManager<
+          _$AppDb,
+          $SyncedMediaTable,
+          SyncedMediaRow,
+          $$SyncedMediaTableFilterComposer,
+          $$SyncedMediaTableOrderingComposer,
+          $$SyncedMediaTableAnnotationComposer,
+          $$SyncedMediaTableCreateCompanionBuilder,
+          $$SyncedMediaTableUpdateCompanionBuilder,
+          (
+            SyncedMediaRow,
+            BaseReferences<_$AppDb, $SyncedMediaTable, SyncedMediaRow>,
+          ),
+          SyncedMediaRow,
+          PrefetchHooks Function()
+        > {
+  $$SyncedMediaTableTableManager(_$AppDb db, $SyncedMediaTable table)
+    : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$SyncedMediaTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$SyncedMediaTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$SyncedMediaTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> id = const Value.absent(),
+            Value<int?> unusedAt = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) => SyncedMediaCompanion(id: id, unusedAt: unusedAt, rowid: rowid),
+          createCompanionCallback:
+              ({
+                required String id,
+                Value<int?> unusedAt = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => SyncedMediaCompanion.insert(
+                id: id,
+                unusedAt: unusedAt,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$SyncedMediaTable, SyncedMediaRow>(table),
+                  BaseReferences<_$AppDb, $SyncedMediaTable, SyncedMediaRow>(
+                    db,
+                    table,
+                    e,
+                  ),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$SyncedMediaTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDb,
+      $SyncedMediaTable,
+      SyncedMediaRow,
+      $$SyncedMediaTableFilterComposer,
+      $$SyncedMediaTableOrderingComposer,
+      $$SyncedMediaTableAnnotationComposer,
+      $$SyncedMediaTableCreateCompanionBuilder,
+      $$SyncedMediaTableUpdateCompanionBuilder,
+      (
+        SyncedMediaRow,
+        BaseReferences<_$AppDb, $SyncedMediaTable, SyncedMediaRow>,
+      ),
+      SyncedMediaRow,
+      PrefetchHooks Function()
+    >;
 
 class $AppDbManager {
   final _$AppDb _db;
@@ -2594,4 +2965,6 @@ class $AppDbManager {
       $$SettingsTableTableManager(_db, _db.settings);
   $$MediaTableTableManager get media =>
       $$MediaTableTableManager(_db, _db.media);
+  $$SyncedMediaTableTableManager get syncedMedia =>
+      $$SyncedMediaTableTableManager(_db, _db.syncedMedia);
 }

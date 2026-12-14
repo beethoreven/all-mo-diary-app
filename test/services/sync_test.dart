@@ -183,6 +183,22 @@ void main() {
 
   /// An image added to the phone, some weeks ago unless [justNow]: the cloud switch was off, or there was
   /// no Wi‑Fi. One that old doesn't stay on the phone once the cloud has it.
+  /// The next day's first pass on [p], with everything in the cloud uploaded long ago: it compares the
+  /// cloud with the diaries.
+  Future<void> reconcile(_Phone p) async {
+    for (final f in cloud.files.values) {
+      f.createdAt = f.createdAt.subtract(const Duration(days: 8));
+    }
+    await p.store.setSetting(SyncKeys.reconciledDay, null);
+    await p.sync.syncNow();
+  }
+
+  /// The names of what is in the user's Drive and not in its trash.
+  List<String> shown() => [
+        for (final MapEntry(:key, :value) in cloud.files.entries)
+          if (!value.appData && !cloud.trashed.contains(key)) value.name,
+      ];
+
   Future<String> addImage(_Phone p, {bool justNow = false}) async {
     final id = Store.newId();
     final f = p.store.imageFile(id);
@@ -377,8 +393,9 @@ void main() {
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
     await a.store.save(DiaryInput(id: d.id, day: day, title: '圖拿掉了', body: DiaryBody.empty));
-    await a.sync.syncNow();
-    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), isEmpty);
+    await reconcile(a);
+    expect(shown(), isEmpty);
+    expect(cloud.trashed, hasLength(1), reason: 'in the trash, not gone for good');
     expect(await a.store.mediaRow(id), isNull);
   });
 
@@ -473,8 +490,8 @@ void main() {
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
     await a.store.delete(d.id);
-    await a.sync.syncNow();
-    expect(cloud.files.values.where((f) => f.name.endsWith('.mp4') || f.name.endsWith('.jpg')), isEmpty);
+    await reconcile(a);
+    expect(shown(), isEmpty);
     expect(await a.store.mediaRows(), isEmpty);
   });
 
@@ -688,6 +705,7 @@ void main() {
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
     await a.store.save(DiaryInput(day: day.addDays(1), title: '沒看的', body: bodyWithImage(other)));
     await a.sync.resolveImage(id);
+    await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
     expect(a.files.map((f) => f.path), [a.store.cachedImageFile(id).path]);
   });
@@ -922,6 +940,7 @@ void main() {
     expect(b.files, isEmpty);
     await b.sync.syncNow();
     await a.sync.syncNow();
+    await a.store.cleanupMedia(); // the next start, or saving something
     expect(a.files, isEmpty, reason: 'the deletion reached the phone that uploaded it');
   });
 
@@ -959,10 +978,11 @@ void main() {
     final id = await oneImage();
     await b.sync.setDiariesOn(true);
     await b.sync.resolveImage(id);
-    // Being edited on b while a deletes the diary, and with it the cloud's copy.
+    // Being edited on b while a deletes the diary, and the cloud's copy goes too.
     await b.store.saveDraft(key: 'edit:x', day: day.addDays(1), title: '', body: bodyWithImage(id));
     await a.store.delete((await a.store.diaryOn(day))!.id);
     await a.sync.syncNow();
+    cloud.files.remove(inCloud('$id.jpg'));
     await b.later(const Duration(days: 8));
     await b.sync.syncNow();
     expect(await b.store.diaryOn(day), isNull);
@@ -1031,16 +1051,16 @@ void main() {
     await b.sync.setMediaOn(true);
     expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
     expect(b.files, isEmpty);
-    expect(await b.store.mediaRow(id), isNull, reason: 'still the other phone\'s');
   });
 
   test('with the diaries not synced, each phone has a copy of its own in the cloud', () async {
     final id = await oneImage();
     await b.sync.setDiariesOn(true);
     await b.sync.setMediaOn(true);
-    await b.sync.setDiariesOn(false);
     await b.sync.setMediaOn(false);
-    await b.sync.setMediaOn(true);
+    await b.sync.setDiariesOn(false);
+    await b.store.setSetting(SyncKeys.media, '1'); // app 2.2.1 allowed it
+    await b.sync.syncNow();
     expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(2));
     await b.store.delete((await b.store.diaryOn(day))!.id);
     await b.sync.syncNow();
@@ -1164,6 +1184,7 @@ void main() {
       final id = await addImage(a);
       await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(id)));
     }
+    await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
     expect(a.files, isEmpty);
     var downloads = 0;
@@ -1202,6 +1223,7 @@ void main() {
 
   for (final when in ['before its image is read', 'when the cloud just has its image']) {
     test('a diary deleted while uploading, $when, leaves nothing and fails nothing', () async {
+      await a.sync.setDiariesOn(true);
       await a.sync.setMediaOn(true);
       final id = await addImage(a);
       final d = await a.store.save(DiaryInput(day: day, title: '有圖', body: bodyWithImage(id)));
@@ -1216,7 +1238,8 @@ void main() {
       await a.sync.syncNow();
       expect(a.sync.state, SyncState.ok);
       expect(a.files, isEmpty);
-      expect([for (final f in cloud.files.values) f.name], ['$other.jpg']);
+      await reconcile(a); // it may have gone up all the same
+      expect(shown(), ['$other.jpg']);
       expect(await a.store.mediaRow(id), isNull);
     });
   }
@@ -1233,22 +1256,21 @@ void main() {
     expect(a.files.map((f) => f.path), [a.store.imageFile(id).path]);
   });
 
-  test('one file the cloud refuses to delete is tried again later and keeps nothing from being uploaded', () async {
-    final id = await oneImage();
-    final key = inCloud('$id.jpg');
-    await a.store.delete((await a.store.diaryOn(day))!.id);
-    final fresh = await addImage(a);
-    await a.store.save(DiaryInput(day: day.addDays(1), title: '新的', body: bodyWithImage(fresh)));
-    cloud.refuses[key] = 'unauthorized';
+  test('one file the cloud refuses to move to the trash keeps nothing from being settled, and is tried again', () async {
+    final id = await oneImage(), second = await addImage(a);
+    final d = await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(second)));
     await a.sync.syncNow();
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await a.store.delete(d.id);
+    cloud.refuses[inCloud('$id.jpg')] = 'unauthorized';
+    await reconcile(a);
     expect(a.sync.state, SyncState.ok);
-    expect(cloud.files.values.where((f) => f.name == '$fresh.jpg'), hasLength(1));
-    expect(cloud.files, contains(key));
+    expect(shown(), ['$id.jpg']);
 
     cloud.refuses.clear();
-    await a.sync.syncNow();
-    expect(cloud.files, isNot(contains(key)));
-    expect(await a.store.mediaRow(id), isNull);
+    await reconcile(a);
+    expect(shown(), isEmpty);
+    expect(await a.store.mediaRows(), isEmpty);
   });
 
   test('moved or renamed by the user: what another phone uploaded is still found', () async {
@@ -1328,5 +1350,214 @@ void main() {
     await other.sync.syncNow();
     expect(other.sync.state, SyncState.error);
     expect(other.sync.lastError, contains('帳號'));
+  });
+
+  // ── What the user just wrote ──
+
+  for (final what in ['an edit', 'a deletion']) {
+    test('$what made while a newer version comes down is kept, and reaches the other phone', () async {
+      final d = await a.store.save(DiaryInput(day: day, title: '一', body: DiaryBody.empty));
+      await a.sync.setDiariesOn(true);
+      await b.sync.setDiariesOn(true);
+      await a.store.save(DiaryInput(id: d.id, day: day, title: '甲改的', body: DiaryBody.empty));
+      await a.sync.syncNow();
+      cloud.beforeRead = () async {
+        cloud.beforeRead = null;
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+        what == 'an edit'
+            ? await b.store.save(DiaryInput(id: d.id, day: day, title: '乙剛寫的', body: DiaryBody.empty))
+            : await b.store.delete(d.id);
+      };
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      for (final p in [a, b]) {
+        expect((await p.store.diaryOn(day))?.title, what == 'an edit' ? '乙剛寫的' : null);
+      }
+    });
+  }
+
+  test('an edit of a diary from a phone whose clock is ahead isn\'t taken back by the next sync', () async {
+    addTearDown(() => TimeRules.now = DateTime.now);
+    TimeRules.now = () => DateTime.now().add(const Duration(hours: 1));
+    final d = await a.store.save(DiaryInput(day: day, title: '快一小時', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    TimeRules.now = DateTime.now;
+    await b.sync.setDiariesOn(true);
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '乙改的', body: DiaryBody.empty));
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect((await b.store.diaryOn(day))!.title, '乙改的');
+    expect((await a.store.diaryOn(day))!.title, '乙改的');
+  });
+
+  test('another phone sends a newer version right before this one overwrites it: that one stays', () async {
+    final d = await a.store.save(DiaryInput(day: day, title: '一', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    await b.sync.setDiariesOn(true);
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '乙較早', body: DiaryBody.empty));
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await a.store.save(DiaryInput(id: d.id, day: day, title: '甲較晚', body: DiaryBody.empty));
+    cloud.beforeAnswer = (_) async {
+      cloud.beforeAnswer = null;
+      await a.sync.syncNow();
+    };
+    await b.sync.syncNow();
+    expect((await b.store.diaryOn(day))!.title, '甲較晚');
+    expect((await a.store.diaryOn(day))!.title, '甲較晚');
+  });
+
+  // ── The two switches ──
+
+  test('images only with the diaries: not on without them, and the diaries not off before them', () async {
+    await expectLater(a.sync.setMediaOn(true), throwsA(isA<SyncProblem>()));
+    expect(await a.sync.mediaOn, isFalse);
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    await expectLater(a.sync.setDiariesOn(false), throwsA(isA<SyncProblem>()));
+    expect(await a.sync.diariesOn, isTrue);
+    await a.sync.setMediaOn(false);
+    await a.sync.setDiariesOn(false);
+    expect(await a.sync.diariesOn, isFalse);
+  });
+
+  test('how much turning it off downloads: what isn\'t on the phone, whoever uploaded it', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    for (final p in [a, b]) {
+      expect(await p.sync.bytesToBringBack(), bytes.length);
+      await p.sync.resolveImage(id);
+      expect(await p.sync.bytesToBringBack(), 0);
+    }
+  });
+
+  test('a damaged download is no file', () async {
+    final id = await oneImage();
+    cloud.files[inCloud('$id.jpg')]!.bytes = [1];
+    expect(await a.sync.resolveImage(id), isNull);
+    expect(a.files, isEmpty);
+  });
+
+  // ── Once a day, in step with the diaries ──
+
+  test('any phone clears what no diary uses, and only once', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.store.delete((await b.store.diaryOn(day))!.id);
+    await reconcile(b);
+    expect(cloud.trashed, {inCloud('$id.jpg')});
+    cloud.trashed.clear(); // the user wants to keep it
+    await reconcile(b);
+    expect(cloud.trashed, isEmpty);
+  });
+
+  test('uploaded lately, or compared today already: it waits', () async {
+    await oneImage();
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await a.store.setSetting(SyncKeys.reconciledDay, null);
+    await a.sync.syncNow();
+    for (final f in cloud.files.values) {
+      f.createdAt = f.createdAt.subtract(const Duration(days: 8));
+    }
+    await a.sync.syncNow();
+    expect(cloud.trashed, isEmpty);
+  });
+
+  test('never what this phone hasn\'t seen in a synced diary, nor other files', () async {
+    await oneImage();
+    final theirs = await addImage(b);
+    await b.store.save(DiaryInput(day: day.addDays(3), title: '沒有同步的', body: bodyWithImage(theirs)));
+    await b.store.setSetting(SyncKeys.account, 'u1');
+    await b.store.setSetting(SyncKeys.media, '1'); // app 2.2.1 allowed it
+    await b.sync.syncNow();
+    cloud.files['e'] = FakeEntry('全心日記_匯出_1.amd', [1], {}, appData: false);
+    await reconcile(a);
+    expect(cloud.trashed, isEmpty);
+    expect(shown(), contains('$theirs.jpg'));
+  });
+
+  test('a phone that syncs only images takes its own out of the trash and clears nothing', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.setMediaOn(true);
+    await b.store.setSetting(SyncKeys.diaries, null); // app 2.2.1 allowed it
+    final unused = await addImage(a);
+    final d = await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(unused)));
+    await a.sync.syncNow();
+    await a.store.delete(d.id);
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await reconcile(a);
+    expect(cloud.trashed, hasLength(2));
+    await reconcile(b);
+    expect(shown(), ['$id.jpg']);
+  });
+
+  test('a diary whose day is taken here still uses its images', () async {
+    final id = await oneImage();
+    await b.store.save(DiaryInput(day: day, title: '乙的同一天', body: DiaryBody.empty));
+    await b.sync.setDiariesOn(true);
+    await reconcile(b);
+    await reconcile(b);
+    expect(shown(), ['$id.jpg']);
+  });
+
+  test('never while a diary from a newer app can\'t be read', () async {
+    await oneImage();
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    cloud.files['new'] = FakeEntry('amd_diary_x.json', utf8.encode('{"v":2}'), {'u': '5'}, appData: true);
+    await reconcile(a);
+    expect(a.sync.state, SyncState.ok);
+    expect(cloud.trashed, isEmpty);
+  });
+
+  test('used, and gone from the cloud: up again from the phone that has it', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.setMediaOn(true);
+    await b.sync.resolveImage(id);
+    cloud.files.remove(inCloud('$id.jpg'));
+    await reconcile(a);
+    expect(shown(), isEmpty);
+    await reconcile(b);
+    expect(shown(), ['$id.jpg']);
+  });
+
+  test('the whole folder in the trash: the user is told', () async {
+    await oneImage();
+    cloud.trashedFolders.add('folder:全心日記/圖片');
+    await reconcile(a);
+    expect(a.sync.lastError, contains('垃圾桶'));
+  });
+
+  test('replaced before it ever went up, while another phone kept the version that has it: it isn\'t lost', () async {
+    await a.sync.setDiariesOn(true);
+    await a.store.setSetting(SyncKeys.mediaWifiOnly, '1');
+    await a.sync.setMediaOn(true);
+    onWifi = false;
+    final id = await addImage(a);
+    final d = await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.sync.syncNow();
+    await b.sync.setDiariesOn(true);
+    await a.store.save(DiaryInput(id: d.id, day: day, title: '甲拿掉圖', body: DiaryBody.empty));
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '乙改標題', body: bodyWithImage(id)));
+    expect(await a.store.imageFile(id).exists(), isTrue);
+    onWifi = true;
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect(shown(), ['$id.jpg']);
+  });
+
+  test('that only copy goes after 7 days when nothing uses it again', () async {
+    await a.sync.setDiariesOn(true);
+    final id = await addImage(a);
+    final d = await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.sync.syncNow();
+    await a.store.delete(d.id);
+    await a.store.cleanupMedia(onlyOld: true);
+    expect(a.files, hasLength(1));
+    final eightDays = DateTime.now().subtract(const Duration(days: 8)).millisecondsSinceEpoch;
+    await a.store.db.customStatement('UPDATE synced_media SET unused_at = $eightDays');
+    await a.store.cleanupMedia(onlyOld: true);
+    expect(a.files, isEmpty);
   });
 }

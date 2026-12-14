@@ -42,9 +42,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   /// Runs a cloud switch change. Turning a switch on uploads everything once (and turning images
   /// and videos off downloads them back), which can take a while: [working] stays on screen
-  /// meanwhile, then the result replaces it: what [action] returns, or that it is done. Without
-  /// [working] (a change that is instant) nothing is shown unless it fails.
-  Future<void> _toggle(Future<String?> Function() action, {String? working}) async {
+  /// meanwhile, then the result replaces it: what [action] returns, or that it is done ('' says nothing). Without
+  /// [working] (a change that is instant) nothing is shown unless it fails, or [said]: [action] tells itself what
+  /// it is working on.
+  Future<void> _toggle(Future<String?> Function() action, {String? working, bool said = false}) async {
     if (ref.read(authUserProvider) == null) {
       toast(context, '請先用右上角的按鈕登入 Google 帳號');
       return;
@@ -60,8 +61,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     try {
       final result = await action();
       if (result != null) {
-        say(result, const Duration(seconds: 8));
-      } else if (working != null) {
+        if (result.isNotEmpty) say(result, const Duration(seconds: 8));
+      } else if (working != null || said) {
         // The upload's own failures don't throw: the engine records them.
         sync.state == SyncState.error
             ? say(sync.lastError ?? '同步沒有成功，稍後會自動重試', const Duration(seconds: 5))
@@ -75,6 +76,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  /// Turning it off brings everything back first; how much that is, is said before it starts.
+  Future<void> _setMedia(bool on) => _toggle(() async {
+        final sync = ref.read(syncEngineProvider);
+        if (!on) {
+          final bytes = await sync.bytesToBringBack();
+          if (!mounted) return '';
+          final size = bytes < 1024 * 1024 ? '不到 1 MB' : '大約 ${(bytes / 1024 / 1024).ceil()} MB';
+          final ok = await confirmDialog(context,
+              message: bytes == 0
+                  ? '圖片與影片都在手機上，不用下載。要關閉嗎？'
+                  : '關閉前會先把全部圖片與影片下載回手機，$size。空間不足的話會取消，並清掉這次下載的檔案。要關閉嗎？',
+              confirm: bytes == 0 ? '關閉' : '下載並關閉');
+          if (!ok || !mounted) return '';
+        }
+        toast(context, on ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App',
+            duration: const Duration(hours: 1));
+        final int missing;
+        try {
+          missing = await sync.setMediaOn(on);
+        } on CloudError catch (e) {
+          if (on) rethrow;
+          throw SyncProblem('${e.message}。已經下載回來的會先留在手機上，再關一次會從中斷的地方繼續');
+        }
+        if (on) return null;
+        return missing == 0 ? '已關閉，圖片與影片都在手機上了' : '已關閉，圖片與影片都在手機上了，只有 $missing 個在雲端硬碟裡找不到';
+      }, said: true);
 
   /// Checks left today, from the settings already watched here (so the line updates after a check).
   int? _checksLeft(Map<String, String?> raw) =>
@@ -171,21 +199,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ),
       SwitchListTile(
         title: const Text('圖片與影片存到雲端'),
-        subtitle: const Text('存到你的雲端硬碟「全心日記/圖片」「全心日記/影片」資料夾，上傳成功並核對無誤後，'
-            '手機上的那一份 7 天沒看就自動刪掉。之後要看時再下載（需要網路），也是 7 天沒看就刪'),
+        subtitle: Text('存到你的雲端硬碟「全心日記/圖片」「全心日記/影片」資料夾，上傳成功並核對無誤後，'
+            '手機上的那一份 7 天沒看就自動刪掉。之後要看時再下載（需要網路），也是 7 天沒看就刪${diariesOn ? '' : '\n要先打開「日記與雲端同步」'}'),
         isThreeLine: true,
         value: mediaOn,
-        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() async {
-              final int missing;
-              try {
-                missing = await sync.setMediaOn(v);
-              } on CloudError catch (e) {
-                if (v) rethrow;
-                throw SyncProblem('${e.message}。已經下載回來的會先留在手機上，再關一次會從中斷的地方繼續');
-              }
-              if (v) return null;
-              return missing == 0 ? '已關閉，圖片與影片都在手機上了' : '已關閉，圖片與影片都在手機上了，只有 $missing 個在雲端硬碟裡找不到';
-            }, working: v ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App'),
+        onChanged: _busy || syncState == SyncState.running || !diariesOn && !mediaOn ? null : _setMedia,
       ),
       if (mediaOn)
         SwitchListTile(
@@ -202,7 +220,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       if (mediaOn && !diariesOn)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Text('只開了「圖片與影片存到雲端」：日記的文字沒有雲端備份，手機遺失時文字救不回來。建議也打開「日記與雲端同步」。',
+          child: Text('只開了「圖片與影片存到雲端」：日記的文字沒有雲端備份，手機遺失時文字救不回來，雲端硬碟裡用不到的圖片也不會自動清掉。請打開「日記與雲端同步」。',
               style: t.bodySmall!.copyWith(color: c.danger)),
         ),
       if (diariesOn || mediaOn)

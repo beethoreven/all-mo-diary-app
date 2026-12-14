@@ -12,14 +12,17 @@ import 'auth_service.dart';
 /// 雲端檔案的基本資料。
 class CloudFile {
   const CloudFile(
-      {required this.id, required this.name, this.size, this.md5, this.trashed = false, this.props = const {}});
+      {required this.id, required this.name, this.size, this.md5, this.createdAt, this.trashed = false, this.props = const {}});
 
   final String id;
   final String name;
   final int? size;
   final String? md5;
 
-  /// 使用者把它丟進垃圾桶了(還查得到,但過一陣子會被 Google 刪掉)。
+  /// 上傳的時間(雲端的時鐘)。
+  final DateTime? createdAt;
+
+  /// 在垃圾桶裡(還查得到,但過一陣子會被 Google 刪掉)。
   final bool trashed;
 
   /// 檔案的 appProperties(同步用:不必下載內容就知道紀錄的版本)。
@@ -67,6 +70,13 @@ abstract class CloudStore {
   /// 使用者可能把資料夾改名或搬走;App 只看得到自己建立的檔案,檔名又是隨機編號,不會找錯。
   Future<CloudFile?> findByName(String name);
 
+  /// 這個 App 放進使用者雲端硬碟的所有檔案,包含垃圾桶裡的,不含資料夾與 App 專用區。
+  Future<List<CloudFile>> listFiles();
+
+  /// 丟進使用者雲端硬碟的垃圾桶,或從垃圾桶還原。已經不在了就什麼都不做。
+  Future<void> setTrashed(String fileId, bool trashed);
+
+  /// 永久刪除。只用在剛上傳就發現不對的檔案與匯出失敗的半成品;日記用過的檔案一律用 [setTrashed]。
   Future<void> delete(String fileId);
 }
 
@@ -78,7 +88,7 @@ class GoogleDriveStore implements CloudStore {
   /// true:使用者按了按鈕,沒有權限時可以跳出授權畫面。
   final bool interactive;
 
-  static const _fields = 'id,name,size,md5Checksum,trashed,appProperties';
+  static const _fields = 'id,name,size,md5Checksum,createdTime,trashed,appProperties';
   final Map<String, String> _folderCache = {};
 
   /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
@@ -141,6 +151,7 @@ class GoogleDriveStore implements CloudStore {
         name: f.name ?? '',
         size: f.size == null ? null : int.tryParse(f.size!),
         md5: f.md5Checksum,
+        createdAt: f.createdTime,
         trashed: f.trashed ?? false,
         props: {
           for (final e in (f.appProperties ?? const <String, String?>{}).entries)
@@ -286,6 +297,32 @@ class GoogleDriveStore implements CloudStore {
         }
         return null;
       });
+
+  @override
+  Future<List<CloudFile>> listFiles() => _call((api) async {
+        final out = <CloudFile>[];
+        String? page;
+        do {
+          final list = await api.files.list(
+            q: "mimeType != 'application/vnd.google-apps.folder'",
+            pageSize: 1000,
+            pageToken: page,
+            $fields: 'nextPageToken,files($_fields)',
+          );
+          out.addAll([for (final f in list.files ?? const <drive.File>[]) _file(f)]);
+          page = list.nextPageToken;
+        } while (page != null);
+        return out;
+      });
+
+  @override
+  Future<void> setTrashed(String fileId, bool trashed) async {
+    try {
+      await _call((api) => api.files.update(drive.File(trashed: trashed), fileId, $fields: 'id'));
+    } on CloudError catch (e) {
+      if (e.kind != 'not_found') rethrow;
+    }
+  }
 
   @override
   Future<void> delete(String fileId) async {

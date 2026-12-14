@@ -134,4 +134,23 @@ void main() {
     await store.addVideo('v1');
     expect((await store.mediaRow('v1'))!.hasLocal, isTrue);
   });
+
+  for (final on in [true, false]) {
+    test('from app 2.2.1 (schema 5): what it uploaded ${on ? 'was in synced diaries' : 'is of no synced diary'}', () async {
+      final store = open((raw) {
+        for (final sql in [_diaries, _drafts, _settings, _mediaV3, _index]) {
+          raw.execute(sql);
+        }
+        raw.execute('ALTER TABLE diaries ADD COLUMN mood TEXT NULL');
+        raw.execute('ALTER TABLE drafts ADD COLUMN mood TEXT NULL');
+        raw.execute("INSERT INTO media (id, kind, has_local, cloud_file_id, cloud_md5, created_at) "
+            "VALUES ('here', 'image', 1, NULL, NULL, 1), ('up', 'image', 0, 'f1', 'abc', 1)");
+        if (on) raw.execute("INSERT INTO settings (key, value) VALUES ('sync_diaries', '1')");
+        raw.execute('PRAGMA user_version = 5');
+      });
+      addTearDown(store.db.close);
+      expect(await store.syncedMedia(), on ? {'up': null} : isEmpty);
+      expect(await store.getSetting(SyncKeys.refetchDiaries), isNull);
+    });
+  }
 }

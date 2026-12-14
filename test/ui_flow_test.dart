@@ -1091,6 +1091,9 @@ void main() {
     await settle(tester);
     await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
     await settle(tester);
+    expect(find.textContaining('大約 3 MB'), findsOneWidget);
+    await tester.tap(find.text('下載並關閉'));
+    await settle(tester);
     expect(find.textContaining('只有 2 個在雲端硬碟裡找不到'), findsOneWidget);
   });
 
@@ -1124,6 +1127,8 @@ void main() {
     await tester.tap(find.text('App 設定'));
     await settle(tester);
     await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
+    await settle(tester);
+    await tester.tap(find.text('下載並關閉'));
     await settle(tester);
     expect(find.text('已關閉，圖片與影片都在手機上了'), findsOneWidget);
     expect(find.textContaining('無法連上'), findsNothing);
@@ -1222,6 +1227,9 @@ class _TwoMissing extends SyncEngine {
   _TwoMissing({required super.store, required super.auth, required super.cloud});
 
   var missing = 2;
+
+  @override
+  Future<int> bytesToBringBack() async => 5 << 19;
 
   @override
   Future<int> setMediaOn(bool on) async => missing;

@@ -372,6 +372,7 @@ void main() {
     await b.export.apply(data, from, from, ImportConflict.keepPhone);
     from.deleteSync(recursive: true);
     await b.sync.resolveImage('i1'); // this one was opened before it went up
+    await b.sync.setDiariesOn(true);
     await b.sync.setMediaOn(true);
     expect(cloud.files.values.where((f) => f.name.endsWith('.jpg')), hasLength(3));
     expect(filesOn(b), ['cache/i1.jpg']);

@@ -87,6 +87,22 @@ class Media extends Table {
   Set<Column> get primaryKey => {id};
 }
 
+/// The images and videos this phone has seen in a diary that is in the cloud.
+///
+/// Only these does it ever clear from the user's Drive (SyncEngine._reconcile): one it knows nothing of
+/// may belong to a phone whose diaries aren't synced (app versions up to 2.2.1 allowed that).
+@DataClassName('SyncedMediaRow')
+class SyncedMedia extends Table {
+  TextColumn get id => text()();
+
+  /// Since when the phone's own file, which the cloud doesn't have, is used by nothing (ms); see
+  /// Timing.onlyCopyKeep.
+  IntColumn get unusedAt => integer().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
 @DataClassName('SettingRow')
 class Settings extends Table {
   TextColumn get key => text()();
@@ -96,7 +112,7 @@ class Settings extends Table {
   Set<Column> get primaryKey => {key};
 }
 
-@DriftDatabase(tables: [Diaries, Drafts, Settings, Media])
+@DriftDatabase(tables: [Diaries, Drafts, Settings, Media, SyncedMedia])
 class AppDb extends _$AppDb {
   AppDb(super.e);
 
@@ -110,7 +126,7 @@ class AppDb extends _$AppDb {
       ));
 
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 6;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -145,6 +161,13 @@ class AppDb extends _$AppDb {
             // without this. The next sync downloads every such diary once more (SyncKeys.refetchDiaries).
             await customStatement(
                 "INSERT INTO settings (key, value) VALUES ('sync_refetch_diaries', '1') ON CONFLICT (key) DO NOTHING");
+          }
+          if (from < 6) {
+            // Version 6: what this phone uploaded itself while its diaries were synced was in one of them.
+            // What the diaries use now is noted by the next sync.
+            await m.createTable(syncedMedia);
+            await customStatement('INSERT INTO synced_media (id) SELECT id FROM media WHERE cloud_file_id IS NOT NULL '
+                "AND EXISTS (SELECT 1 FROM settings WHERE key = 'sync_diaries' AND value = '1')");
           }
         },
       );

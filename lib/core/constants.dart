@@ -50,6 +50,13 @@ abstract final class Timing {
   /// from when somebody last looked at the phone's copy (or added it).
   static const cacheKeep = Duration(days: 7);
 
+  /// A file in the user's Drive that no diary uses goes to Drive's trash once it has been there this long.
+  static const cloudUnusedKeep = Duration(days: 7);
+
+  /// An image or video whose diary reached the cloud without it stays on the phone this long after it was
+  /// taken out: another phone may be keeping the version that has it, and nobody else has the file.
+  static const onlyCopyKeep = Duration(days: 7);
+
   /// Returning to the app clears what is over by its age at most this often.
   static const housekeepingInterval = Duration(hours: 1);
 

@@ -22,6 +22,9 @@ class FakeCloud implements CloudStore {
 
   String _id() => 'f${_next++}';
 
+  /// What happens while a diary is being downloaded, or written to the cloud.
+  Future<void> Function()? beforeRead;
+
   /// Listings wait for this (when set): lets a test hold a sync pass open.
   Future<void> Function()? beforeList;
 
@@ -38,6 +41,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<Uint8List> readAppData(String fileId) async {
     _check();
+    await beforeRead?.call();
     final e = files[fileId];
     if (e == null) throw const CloudError('not_found', 'not found');
     return Uint8List.fromList(e.bytes);
@@ -111,6 +115,7 @@ class FakeCloud implements CloudStore {
         name: f.name,
         size: f.size,
         md5: tellsNoMd5 ? null : f.md5,
+        createdAt: files[id]!.createdAt,
         trashed: trashed.contains(id) || trashedFolders.contains(files[id]!.folder),
         props: f.props);
   }
@@ -184,6 +189,20 @@ class FakeCloud implements CloudStore {
   }
 
   @override
+  Future<List<CloudFile>> listFiles() async {
+    _check();
+    await beforeList?.call();
+    return [for (final e in files.entries) if (!e.value.appData) _told(e.key)];
+  }
+
+  @override
+  Future<void> setTrashed(String fileId, bool trash) async {
+    _check();
+    if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
+    if (files.containsKey(fileId)) trash ? trashed.add(fileId) : trashed.remove(fileId);
+  }
+
+  @override
   Future<void> delete(String fileId) async {
     _check();
     if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
@@ -199,6 +218,7 @@ class FakeEntry {
   final Map<String, String> props;
   final bool appData;
   final String? folder;
+  DateTime createdAt = DateTime.now();
 
   /// Like Drive, files in the user's folders report the MD5 of what arrived.
   CloudFile toCloud(String id) => CloudFile(
