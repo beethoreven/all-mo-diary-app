@@ -14,11 +14,11 @@ import 'app.dart';
 import 'core/log.dart';
 import 'data/database.dart';
 import 'data/store.dart';
-import 'services/cache_leftovers.dart';
 import 'services/daily_check.dart';
 import 'services/diagnostics.dart';
 import 'services/font_licenses.dart';
 import 'services/font_manager.dart';
+import 'services/housekeeping.dart';
 import 'state/providers.dart';
 
 Future<void> main() async {
@@ -54,13 +54,10 @@ Future<void> main() async {
   final package = await PackageInfo.fromPlatform();
   final version = package.version;
   AppLog.info('app.start', {'version': version});
-  // Remove images and videos left behind by discarded writing. Not awaited: start-up doesn't wait.
-  unawaited(store.cleanupMedia());
   final fonts = FontManager(Directory(p.join(support.path, 'fonts')));
-  unawaited(fonts.cleanupPartials());
-  // The pickers' copies and the scratch folder of an export or import that earlier runs left in
-  // the cache folder (the app closed mid-way, or a version that didn't remove them).
-  unawaited(const CacheLeftovers().sweep());
+  // Files that earlier runs left behind. Not awaited: start-up doesn't wait.
+  final housekeeping = Housekeeping(store: store, fonts: fonts, diagnostics: diagnostics);
+  unawaited(housekeeping.onStart());
   // Restores the remembered account and pass from the database; never asks Google for a silent
   // sign-in (that fails on real phones and shows an account picker).
   final auth = createAuthService(store);
@@ -73,6 +70,7 @@ Future<void> main() async {
       buildNumberProvider.overrideWithValue(package.buildNumber),
       diagnosticsProvider.overrideWithValue(diagnostics),
       fontManagerProvider.overrideWithValue(fonts),
+      housekeepingProvider.overrideWithValue(housekeeping),
     ],
     child: const AllMoDiaryApp(),
   ));

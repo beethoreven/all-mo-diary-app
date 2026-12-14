@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,6 +10,34 @@ import 'package:allmodiary/domain/mood.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// A phone where nothing can be moved out of the cache folder.
+base class _NothingMovesOut extends IOOverrides {
+  @override
+  File createFile(String path) {
+    final file = super.createFile(path);
+    return path.contains('_cache/') ? _CannotMove(file) : file;
+  }
+}
+
+class _CannotMove extends Fake implements File {
+  _CannotMove(this._file);
+
+  final File _file;
+
+  @override
+  Future<bool> exists() => _file.exists();
+
+  @override
+  Future<File> copy(String newPath) => _file.copy(newPath);
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) => _file.delete(recursive: recursive);
+
+  @override
+  Future<File> rename(String newPath) async =>
+      throw FileSystemException('Cannot rename file', _file.path, const OSError('Cross-device link', 18));
+}
 
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
@@ -135,6 +164,146 @@ void main() {
     expect(used.existsSync(), isFalse);
     expect(cover.existsSync(), isFalse);
     expect(await store.counts(), containsPair('videos', 0));
+  });
+
+  String bodyWith(String imageId) => jsonEncode([
+        {'insert': {DiaryBody.imageType: ImageRef(imageId, 1, 1).encode()}},
+        {'insert': '\n'},
+      ]);
+
+  File oldImage(String id) => store.imageFile(id)
+    ..writeAsBytesSync([1, 2, 3])
+    ..setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
+
+  // An import, and bringing images back from the cloud, write `<name>.part` and then rename it.
+  test('files that get their final name while a diary is being saved don\'t make the save fail', () async {
+    var done = false;
+    Future<void> import(int n) async {
+      final whole = store.imageFile('in$n'), part = File('${whole.path}.part');
+      await part.writeAsBytes([1]);
+      while (!done) {
+        await part.rename(whole.path);
+        await whole.rename(part.path);
+      }
+    }
+
+    final imports = [for (var n = 0; n < 4; n++) import(n)];
+    for (var i = 0; i < 100; i++) {
+      await store.save(input(nov10.addDays(i), '$i'));
+      final orphan = oldImage('orphan$i');
+      await store.cleanupMedia();
+      expect(orphan.existsSync(), isFalse, reason: 'the clean-up goes on to the other files');
+    }
+    done = true;
+    await Future.wait(imports);
+    expect(await store.counts(), containsPair('diaries', 100));
+  });
+
+  test('a saved diary is saved, whatever becomes of the clean-up after it', () async {
+    await store.db.customStatement('ALTER TABLE media RENAME TO media_elsewhere');
+    final d = await store.save(input(nov10, 'A'));
+    expect((await store.diaryOn(nov10))!.id, d.id);
+    await store.delete(d.id);
+    expect(await store.diaryOn(nov10), isNull);
+    await store.db.customStatement('ALTER TABLE media_elsewhere RENAME TO media');
+  });
+
+  test('what is in use is read as of one moment: a diary being saved is in it, or its draft', () async {
+    final key = Store.newDraftKey(nov10);
+    await store.saveDraft(key: key, day: nov10, title: 't', body: bodyWith('i'));
+    final (used, inUse, _) = await (
+      store.usedMediaIds(),
+      store.mediaInUse(),
+      store.save(input(nov10, 't', body: bodyWith('i')), draftKey: key),
+    ).wait;
+    expect({...used.diaries, ...used.drafts}, {'i'});
+    expect(inUse.keys, ['i']);
+  });
+
+  test('an image put back into a draft while the clean-up is on its way stays', () async {
+    final f = oldImage('back');
+    final cleaning = store.cleanupMedia();
+    await store.saveDraft(key: 'new:$nov10', day: nov10, title: '', body: bodyWith('back'));
+    await cleaning;
+    expect(f.existsSync(), isTrue);
+  });
+
+  test('an upload that ends while the clean-up is on its way keeps its row: the sync deletes the cloud copy', () async {
+    // Many, so that the clean-up is still at it when the uploads end.
+    for (var i = 0; i < 40; i++) {
+      oldImage('up$i');
+      await store.addImage('up$i');
+    }
+    final cleaning = store.cleanupMedia();
+    final kept = <String>{};
+    for (var i = 39; i >= 0; i--) {
+      if (await store.setMediaCloud('up$i', fileId: 'f$i', md5: null)) kept.add('up$i');
+    }
+    await cleaning;
+    final rows = await store.mediaRows();
+    expect({for (final r in rows) r.id}, kept);
+    expect(rows.where((r) => r.hasLocal), isEmpty);
+    expect(images.listSync(), isEmpty);
+  });
+
+  test('images an import puts into a diary while the clean-up is on its way stay', () async {
+    for (var i = 0; i < 300; i++) {
+      oldImage('orphan$i');
+    }
+    for (var i = 0; i < 30; i++) {
+      store.imageFile('in$i').writeAsBytesSync([1]); // just copied, in no diary yet
+    }
+    final cleaning = store.cleanupMedia();
+    while (images.listSync().length == 330) {
+      await Future<void>.delayed(Duration.zero); // until it knows what is in use and begins to delete
+    }
+    for (var i = 0; i < 30; i++) {
+      await store.markUnseen('in$i', MediaKind.image); // the diary is stored now
+    }
+    await cleaning;
+    expect(images.listSync(), hasLength(30));
+  });
+
+  test('giving up the phone\'s own file: one just added is moved to the cache, an old one goes', () async {
+    final fresh = store.imageFile('fresh')..writeAsBytesSync([1, 2, 3]);
+    final old = oldImage('old')..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 8)));
+    final added = DateTime.now().subtract(const Duration(days: 3));
+    fresh.setLastModifiedSync(added);
+    for (final id in ['fresh', 'old']) {
+      await store.addImage(id);
+      await store.giveUpOwn(id, MediaKind.image);
+      expect((await store.mediaRow(id))!.hasLocal, isFalse);
+    }
+    expect((fresh.existsSync(), old.existsSync()), (false, false));
+    expect(store.cachedImageFile('old').existsSync(), isFalse);
+    expect(store.cachedImageFile('fresh').readAsBytesSync(), [1, 2, 3]);
+    expect(store.cachedImageFile('fresh').lastModifiedSync().difference(added).inMinutes, 0,
+        reason: 'its 7 days go on, they don\'t start again');
+  });
+
+  test('a file that can\'t be moved to the cache folder just goes: the cloud has it', () async {
+    final own = store.imageFile('x')..writeAsBytesSync([1]);
+    await store.addImage('x');
+    // Something in the way of the folder.
+    File(store.cachedImageFile('x').parent.path).writeAsBytesSync([0]);
+    await store.giveUpOwn('x', MediaKind.image);
+    expect(own.existsSync(), isFalse);
+    expect((await store.mediaRow('x'))!.hasLocal, isFalse);
+    File(store.cachedImageFile('x').parent.path).deleteSync();
+  });
+
+  test('a download that can\'t be moved out of the cache folder is copied, and doesn\'t stay there', () async {
+    final cached = store.cachedImageFile('c')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1, 2, 3]);
+    expect(
+        await IOOverrides.runWithIOOverrides(
+            () => store.takeFromCache('c', MediaKind.image, move: true), _NothingMovesOut()),
+        isTrue);
+    expect(store.imageFile('c').readAsBytesSync(), [1, 2, 3]);
+    expect((await store.mediaRow('c'))!.hasLocal, isTrue);
+    expect(cached.existsSync(), isFalse);
+    expect(images.listSync(), hasLength(1), reason: 'no half copy either');
   });
 
   test('deleting a diary removes its images (once old enough)', () async {

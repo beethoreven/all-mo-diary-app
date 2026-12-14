@@ -9,6 +9,7 @@ import '../../core/time.dart';
 import '../../data/store.dart';
 import '../../services/auth_service.dart';
 import '../../services/daily_check.dart';
+import '../../services/drive_store.dart';
 import '../../services/sync_engine.dart';
 import '../../state/providers.dart';
 import '../first_run/name_dialog.dart';
@@ -41,9 +42,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   /// Runs a cloud switch change. Turning a switch on uploads everything once (and turning images
   /// and videos off downloads them back), which can take a while: [working] stays on screen
-  /// meanwhile, then the result replaces it. Without [working] (a change that is instant) nothing
-  /// is shown unless it fails.
-  Future<void> _toggle(Future<void> Function() action, {String? working}) async {
+  /// meanwhile, then the result replaces it: what [action] returns, or that it is done. Without
+  /// [working] (a change that is instant) nothing is shown unless it fails.
+  Future<void> _toggle(Future<String?> Function() action, {String? working}) async {
     if (ref.read(authUserProvider) == null) {
       toast(context, '請先用右上角的按鈕登入 Google 帳號');
       return;
@@ -57,8 +58,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     setState(() => _busy = true);
     if (working != null) say(working, const Duration(hours: 1));
     try {
-      await action();
-      if (working != null) {
+      final result = await action();
+      if (result != null) {
+        say(result, const Duration(seconds: 8));
+      } else if (working != null) {
         // The upload's own failures don't throw: the engine records them.
         sync.state == SyncState.error
             ? say(sync.lastError ?? '同步沒有成功，稍後會自動重試', const Duration(seconds: 5))
@@ -161,15 +164,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         subtitle: Text(signedIn && diariesOn ? '存到你自己的 Google 雲端硬碟中只有本 App 能讀取的區域\n$lastLine' : '存到你自己的 Google 雲端硬碟中只有本 App 能讀取的區域'),
         isThreeLine: signedIn && diariesOn,
         value: diariesOn,
-        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() => sync.setDiariesOn(v), working: v ? '正在同步日記，請稍候，不要關閉 App' : null),
+        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() async {
+              await sync.setDiariesOn(v);
+              return null;
+            }, working: v ? '正在同步日記，請稍候，不要關閉 App' : null),
       ),
       SwitchListTile(
         title: const Text('圖片與影片存到雲端'),
-        subtitle: const Text('存到你的雲端硬碟「全心日記/圖片」「全心日記/影片」資料夾，上傳成功並核對無誤後才刪掉手機上的那一份'),
+        subtitle: const Text('存到你的雲端硬碟「全心日記/圖片」「全心日記/影片」資料夾，上傳成功並核對無誤後，'
+            '手機上的那一份 7 天沒看就自動刪掉。之後要看時再下載（需要網路），也是 7 天沒看就刪'),
         isThreeLine: true,
         value: mediaOn,
-        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() => sync.setMediaOn(v),
-            working: v ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App'),
+        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() async {
+              final int missing;
+              try {
+                missing = await sync.setMediaOn(v);
+              } on CloudError catch (e) {
+                if (v) rethrow;
+                throw SyncProblem('${e.message}。已經下載回來的會先留在手機上，再關一次會從中斷的地方繼續');
+              }
+              if (v) return null;
+              return missing == 0 ? '已關閉，圖片與影片都在手機上了' : '已關閉，圖片與影片都在手機上了，只有 $missing 個在雲端硬碟裡找不到';
+            }, working: v ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App'),
       ),
       if (mediaOn)
         SwitchListTile(

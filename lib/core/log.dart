@@ -35,7 +35,7 @@ abstract final class AppLog {
     final dir = Directory(p.join(noBackupDir, 'diagnostics'));
     await dir.create(recursive: true);
     _dir = dir;
-    await _prune();
+    await prune();
     final pending = List<String>.of(_pending);
     _pending.clear();
     for (final line in pending) {
@@ -104,7 +104,9 @@ abstract final class AppLog {
     }).catchError((Object _) {});
   }
 
-  /// 刪掉超過 7 天的檔案,並維持總大小在 2 MB 以內(先刪最舊的)。
+  /// 刪掉超過 7 天的檔案,並維持總大小在 2 MB 以內(先刪最舊的)。跟寫入排同一條隊,不會同時動同一個檔案。
+  static Future<void> prune() => _writing = _writing.then((_) => _prune()).catchError((Object _) {});
+
   static Future<void> _prune() async {
     final dir = _dir;
     if (dir == null) return;
@@ -134,10 +136,9 @@ abstract final class AppLog {
 
   /// 最近 7 天的記錄(送意見回饋用)。
   static Future<List<Map<String, Object?>>> recent() async {
-    await _writing;
+    await prune();
     final dir = _dir;
     if (dir == null) return const [];
-    await _prune();
     final files = [await for (final e in dir.list()) if (e is File && e.path.endsWith('.jsonl')) e]
       ..sort((a, b) => a.path.compareTo(b.path));
     final out = <Map<String, Object?>>[];

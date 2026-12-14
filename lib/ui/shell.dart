@@ -304,7 +304,10 @@ Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser 
   if (!context.mounted) return;
   if (action == 'relogin') return signInFlow(context, ref);
   if (action != 'logout') return;
-  final ok = await confirmDialog(context, message: '要登出嗎？手機上的日記會保留。', confirm: '登出');
+  final inCloud = await ref.read(syncEngineProvider).mediaOn;
+  if (!context.mounted) return;
+  final ok = await confirmDialog(context,
+      message: '要登出嗎？手機上的日記會保留。${inCloud ? '存在雲端硬碟的圖片與影片，要再登入才能下載來看。' : ''}', confirm: '登出');
   if (!ok) return;
   await auth.signOut();
   if (context.mounted) toast(context, '已登出');

@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/files.dart';
 import '../../core/log.dart';
 import '../../data/store.dart';
 import '../../services/auth_service.dart';
@@ -40,6 +41,7 @@ String _message(Object e) => switch (e) {
       CloudError() => e.message,
       DriveNotAuthorized() => '需要雲端硬碟的權限才能匯出或匯入',
       NotSignedIn() => '請先用 Google 帳號登入',
+      _ when isNoRoom(e) => '手機的空間不足，請先騰出空間再試',
       _ => '沒有成功，請稍後再試',
     };
 
@@ -168,24 +170,34 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     if (!await ensureSignedIn(context, ref, _signInFirst) || !mounted) return;
     final service = ref.read(exportServiceProvider);
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
+    // Kept from the start: the export goes on when this page is left, and how it ended must be told then
+    // too. A file that lacks something, or none at all, would otherwise pass for a complete one.
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    void say(String text) => messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
     Directory? tmp;
     try {
       tmp = await _tmp();
-      final name = await service.export(tmp);
+      final (:name, :missing) = await service.export(tmp);
+      final lacks = missing == 0 ? '' : '有 $missing 個圖片或影片在雲端硬碟裡找不到，沒有放進這個檔案。';
       if (mounted) {
         await showDialog<void>(
           context: context,
           builder: (ctx) => AlertDialog(
             title: const Text('匯出完成'),
             content: Text('已存到你的 Google 雲端硬碟「全心日記」資料夾：\n$name\n\n'
-                '這個檔案已加密，只有用這個 Google 帳號登入全心日記才能匯入。'),
+                '這個檔案已加密，只有用這個 Google 帳號登入全心日記才能匯入。'
+                '${lacks.isEmpty ? '' : '\n\n$lacks'}'),
             actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('好'))],
           ),
         );
+      } else {
+        say('匯出完成，已存到你的 Google 雲端硬碟「全心日記」資料夾。$lacks');
       }
     } catch (e, st) {
       AppLog.error('export.failed', e, st);
-      if (mounted) toast(context, _message(e), duration: const Duration(seconds: 5));
+      say(mounted ? _message(e) : '匯出沒有完成。${_message(e)}');
     } finally {
       await _removeTmp(tmp);
       service.end();

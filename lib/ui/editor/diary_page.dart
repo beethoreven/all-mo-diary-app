@@ -442,6 +442,8 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
       image: sync.resolveImage,
       video: sync.resolveVideo,
       videoProgress: sync.videoProgress,
+      whyNot: (id) => sync.notHad[id],
+      playing: (id, on) => on ? sync.playing.add(id) : sync.playing.remove(id),
       keepScreenOn: ref.read(videoServiceProvider).platform.keepScreenOn,
     );
   }

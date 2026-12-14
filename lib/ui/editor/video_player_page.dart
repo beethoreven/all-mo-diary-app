@@ -9,13 +9,20 @@ import 'package:video_player/video_player.dart';
 
 import '../../core/log.dart';
 import '../../core/time.dart';
+import '../../services/sync_engine.dart' show Fetched;
 
 /// Where the diary body gets the files of its images and videos.
 class MediaSource {
-  const MediaSource({required this.image, required this.video, required this.videoProgress, required this.keepScreenOn});
+  const MediaSource(
+      {required this.image,
+      required this.video,
+      required this.videoProgress,
+      required this.whyNot,
+      required this.playing,
+      required this.keepScreenOn});
 
   /// The file to show for an image id: on the phone, cached, or downloaded from the cloud.
-  /// null when it can't be had now.
+  /// null when it can't be had ([whyNot]).
   final Future<File?> Function(String id) image;
 
   /// The same for a video id.
@@ -24,8 +31,35 @@ class MediaSource {
   /// How much of a video's download has arrived (0–1); null while there is nothing to tell.
   final ValueListenable<double?> Function(String id) videoProgress;
 
+  /// Why the last look for an image or video found nothing. null when that isn't known.
+  final Fetched? Function(String id) whyNot;
+
+  /// Says that a video is being played (on) or no longer is: its file stays on the phone meanwhile.
+  final void Function(String id, bool on) playing;
+
   /// Keeps the screen from switching itself off while a video plays.
   final Future<void> Function(bool on) keepScreenOn;
+
+  /// What to show in place of an image that can't be had. It says what would help: "needs the network"
+  /// sends somebody who is signed out looking in the wrong place.
+  String insteadOfImage(String id) => switch (whyNot(id)) {
+        Fetched.gone => '在雲端硬碟裡找不到這張圖片',
+        Fetched.signedOut => '登入 Google 帳號後才能顯示',
+        Fetched.otherAccount => '這張圖片在另一個 Google 帳號的雲端硬碟裡',
+        Fetched.noPermission => '需要雲端硬碟的權限才能顯示',
+        Fetched.noRoom => '手機的空間不足，無法下載這張圖片',
+        _ => '需要網路才能顯示',
+      };
+
+  /// The same for a video.
+  String insteadOfVideo(String id) => switch (whyNot(id)) {
+        Fetched.gone => '在雲端硬碟裡找不到這段影片',
+        Fetched.signedOut => '登入 Google 帳號後才能播放這段影片',
+        Fetched.otherAccount => '這段影片在另一個 Google 帳號的雲端硬碟裡',
+        Fetched.noPermission => '需要雲端硬碟的權限才能播放這段影片',
+        Fetched.noRoom => '手機的空間不足，無法下載這段影片',
+        _ => '需要網路才能播放這段影片',
+      };
 }
 
 /// Plays one diary video over the whole screen, with sound. The rest of the app is portrait only;
@@ -56,12 +90,15 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     super.initState();
     SystemChrome.setPreferredOrientations(
         const [DeviceOrientation.portraitUp, DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+    // Before the file is looked up: the sync may be about to delete the very file that is found.
+    widget.media.playing(widget.id, true);
     _open();
   }
 
   @override
   void dispose() {
     _closePlayer();
+    widget.media.playing(widget.id, false);
     SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
     super.dispose();
   }
@@ -180,10 +217,10 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       case _Stage.opening:
         return const Center(child: CircularProgressIndicator());
       case _Stage.unavailable:
-        return _message('需要網路才能播放這段影片\n（點一下重試）', onTap: _open);
+        return _message('${widget.media.insteadOfVideo(widget.id)}\n（點一下重試）', onTap: _open);
       case _Stage.unplayable:
-        // Trying again looks the file up afresh: the sync may have moved it from the phone to the
-        // cache between finding it and opening it.
+        // Trying again looks the file up afresh: Android may have cleared the cache between finding
+        // it and opening it.
         return _message('無法播放這段影片\n（點一下重試）', onTap: _open);
       case _Stage.ready:
         final player = _player!;

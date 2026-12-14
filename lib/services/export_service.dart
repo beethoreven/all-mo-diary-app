@@ -5,6 +5,7 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../core/files.dart';
 import '../core/log.dart';
 import '../core/time.dart';
 import '../data/database.dart';
@@ -148,14 +149,17 @@ class ExportService {
     };
   }
 
-  /// Exports to the user's Drive. Returns the file name. [tmpDir] is a scratch folder.
-  Future<String> export(Directory tmpDir) async {
+  /// Exports to the user's Drive. [tmpDir] is a scratch folder. Returns the file's name and how many
+  /// images and videos aren't in it because the cloud, where they should be, doesn't have them: that
+  /// can't be helped by trying again, and must not keep everything else from being exported.
+  Future<({String name, int missing})> export(Directory tmpDir) async {
     final drive = cloud(interactive: true);
     final key = await ExportKeys(drive).getOrCreate();
     final data = await buildData();
     await tmpDir.create(recursive: true);
     final zipFile = File(p.join(tmpDir.path, 'export.zip'));
     final encoder = ZipFileEncoder()..create(zipFile.path);
+    var missing = 0;
     try {
       final json = utf8.encode(jsonEncode(data));
       encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
@@ -165,21 +169,30 @@ class ExportService {
         images.addAll(DiaryBody.imageIds(body));
         videos.addAll(DiaryBody.videoIds(body));
       }
-      for (final id in images) {
-        final file = await sync.resolveImage(id);
-        if (file == null) {
-          throw const ExportProblem('有圖片只在雲端、現在下載不到，請確認網路後再試');
+      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed:
+      // the phone never holds more than one of them for the export, and none once it is over.
+      Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
+        final what = kind == MediaKind.video ? '影片' : '圖片';
+        switch (await sync.withFile(id, kind, tmpDir, (file) => encoder.addFile(file, name, level))) {
+          case Fetched.ok:
+            break;
+          case Fetched.gone:
+            missing++;
+          case Fetched.otherAccount:
+            throw ExportProblem('有$what在另一個 Google 帳號的雲端硬碟裡，請換回原本的帳號再匯出');
+          case Fetched.noRoom:
+            throw const ExportProblem('手機的空間不足，請先騰出空間再試');
+          case Fetched.signedOut || Fetched.noPermission || Fetched.unreachable:
+            throw ExportProblem('有$what只在雲端、現在下載不到，請確認網路後再試');
         }
-        await encoder.addFile(file, 'images/$id.jpg');
+      }
+      for (final id in images) {
+        await pack(id, MediaKind.image, 'images/$id.jpg');
       }
       for (final id in videos) {
-        final file = await sync.resolveVideo(id);
-        if (file == null) {
-          throw const ExportProblem('有影片只在雲端、現在下載不到，請確認網路後再試');
-        }
         // Stored, not compressed again: an MP4 is already compressed, and deflating tens of
         // megabytes per video would only make the export slower.
-        await encoder.addFile(file, 'videos/$id.mp4', ZipFileEncoder.store);
+        await pack(id, MediaKind.video, 'videos/$id.mp4', ZipFileEncoder.store);
       }
     } finally {
       await encoder.close();
@@ -198,8 +211,8 @@ class ExportService {
     final folderId = await drive.folder(folder);
     await drive.upload(folderId, name, out.openRead(), await out.length(), 'application/octet-stream');
     await out.delete();
-    AppLog.info('export.done', {'diaries': (data['diaries']! as List).length});
-    return name;
+    AppLog.info('export.done', {'diaries': (data['diaries']! as List).length, 'missing': missing});
+    return (name: name, missing: missing);
   }
 
   /// Whether [file] starts like a zip: a transfer package (see [open]).
@@ -413,22 +426,28 @@ class ExportService {
         kept++;
         continue;
       }
-      for (final imageId in DiaryBody.imageIds(body)) {
-        if (await _bringIn(imageId, MediaKind.image, images)) imageCount++;
-      }
-      for (final videoId in DiaryBody.videoIds(body)) {
-        if (await _bringIn(videoId, MediaKind.video, videos)) videoCount++;
-      }
+      final broughtIn = <(String, MediaKind)>[
+        for (final imageId in DiaryBody.imageIds(body))
+          if (await _bringIn(imageId, MediaKind.image, images)) (imageId, MediaKind.image),
+        for (final videoId in DiaryBody.videoIds(body))
+          if (await _bringIn(videoId, MediaKind.video, videos)) (videoId, MediaKind.video),
+      ];
+      imageCount += broughtIn.where((m) => m.$2 == MediaKind.image).length;
+      videoCount += broughtIn.where((m) => m.$2 == MediaKind.video).length;
       // Replacing is one step: the phone's diary is never deleted without the imported one taking its day.
       await store.db.transaction(() async {
         if (replacing) await store.tombstone(onDay.id);
         // toCompanion(false): null columns (no mood) overwrite too.
         await store.db.into(store.db.diaries).insertOnConflictUpdate(row.toCompanion(false));
       });
+      // Only now that a diary uses them: until then their being new keeps them (Store.cleanupMedia).
+      for (final (mediaId, kind) in broughtIn) {
+        await store.markUnseen(mediaId, kind);
+      }
       replacing ? replaced++ : added++;
     }
-    // Images and videos of replaced diaries are no longer used.
-    if (replaced > 0) await store.cleanupMedia();
+    // Images and videos of replaced diaries are no longer used. They go with the next saved diary or the
+    // next start, not now: a diary may be open for editing meanwhile (Store.cleanupMedia).
     final name = data['user_name'];
     if (name is String && name.trim().isNotEmpty && await store.getSetting(Keys.userName) == null) {
       await store.setSetting(Keys.userName, name);
@@ -438,18 +457,24 @@ class ExportService {
     return ImportResult(added: added, replaced: replaced, kept: kept, images: imageCount, videos: videoCount);
   }
 
-  /// Copies one image or video of an export onto the phone, unless the phone (or its cloud) already
-  /// has it. true when it was copied.
+  /// Copies one image or video of an export onto the phone, unless the phone has it. true when it was
+  /// copied. A row saying that the cloud has it is no reason to leave it out: it may be gone there. When
+  /// it isn't, the next sync frees the phone's copy again.
   Future<bool> _bringIn(String id, MediaKind kind, Directory from) async {
     final src = File(p.join(from.path, '$id.${kind.ext}'));
     final dst = store.mediaFile(id, kind);
-    if (!await src.exists() || await dst.exists() || await store.mediaRow(id) != null) return false;
+    if (!await src.exists() || await dst.exists()) return false;
     await dst.parent.create(recursive: true);
     // Under a temporary name until complete: a half-copied file at the real name would be shown
     // (and uploaded) as if it were whole.
     final tmp = File('${dst.path}.part');
-    await src.copy(tmp.path);
-    await tmp.rename(dst.path);
+    try {
+      await src.copy(tmp.path);
+      await tmp.rename(dst.path);
+    } catch (_) {
+      await deleteIfThere(tmp); // Most likely the phone is full: half a file would only take more room.
+      rethrow;
+    }
     await store.addMedia(id, kind);
     return true;
   }

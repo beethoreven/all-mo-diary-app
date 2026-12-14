@@ -24,6 +24,22 @@ class Diagnostics {
     await AppLog.init(noBackupDir);
   }
 
+  /// 上次原生層當機的內容(意見回饋會附上)。
+  File get crashText => File(p.join(noBackupDir, 'last_native_crash.txt'));
+
+  /// 當機的內容跟記錄檔一樣只留 7 天:當機當下寫的那一份(AllMoDiaryApp.kt,要進到主畫面才會被讀走)
+  /// 與讀走之後存的這一份。
+  Future<void> pruneCrashText() async {
+    final cutoff = DateTime.now().subtract(Timing.logRetention);
+    for (final f in [File(p.join(noBackupDir, 'native_crash.txt')), crashText]) {
+      try {
+        if (await f.exists() && (await f.lastModified()).isBefore(cutoff)) await f.delete();
+      } on FileSystemException catch (e) {
+        AppLog.warn('diag.crash_text_kept', {'type': e.runtimeType.toString()});
+      }
+    }
+  }
+
   /// App 第一次開啟時在手機上產生的隨機碼,只在送出意見回饋時附上;
   /// 放在不會被自動備份的資料夾,重新安裝就會換一個(用來看出是否重新安裝過)。
   Future<String> installId() async {
@@ -45,9 +61,8 @@ class Diagnostics {
       final native = await PlatformInfo.takeNativeCrash();
       if (native != null) {
         AppLog.warn('diag.native_crash_file');
-        await File(p.join(noBackupDir, 'last_native_crash.txt')).writeAsString(native.length > FeedbackSpec.traceMaxBytes
-            ? native.substring(0, FeedbackSpec.traceMaxBytes)
-            : native);
+        await crashText.writeAsString(
+            native.length > FeedbackSpec.traceMaxBytes ? native.substring(0, FeedbackSpec.traceMaxBytes) : native);
       }
       final exits = await PlatformInfo.exitReasons();
       final seen = int.tryParse(await store.getSetting(_crashSeenKey) ?? '') ?? 0;

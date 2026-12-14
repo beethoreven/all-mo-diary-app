@@ -46,6 +46,21 @@ abstract final class Timing {
   static const syncRetryInterval = Duration(minutes: 5);
   static const syncRetriesPerHalfDay = 10;
 
+  /// The end of every temporary file, whatever it is. For an image or video that is in the cloud it counts
+  /// from when somebody last looked at the phone's copy (or added it).
+  static const cacheKeep = Duration(days: 7);
+
+  /// Returning to the app clears what is over by its age at most this often.
+  static const housekeepingInterval = Duration(hours: 1);
+
+  /// A `.part` file untouched for this long belongs to work that is over (the app was closed during
+  /// it): nothing writes to one that rarely.
+  static const partAbandoned = Duration(hours: 1);
+
+  /// Bringing every image and video back from the cloud can break off part-way. What is back stays on
+  /// the phone for this long, so that the next try goes on from there.
+  static const switchOffGoesOn = Duration(days: 1);
+
   /// Daily check failures: at least 2 hours apart, at most 5 retries a day.
   static const dailyCheckRetryGap = Duration(hours: 2);
   static const dailyCheckRetriesPerDay = 5;

@@ -146,7 +146,7 @@ class DiagnosticsChannel(private val context: Context) {
     private fun logcat(lines: Int): String {
         val process = ProcessBuilder(
             "logcat", "-d", "-t", lines.coerceIn(1, 500).toString(), "-v", "threadtime",
-            "flutter:V", "MamaFufood:V", "AndroidRuntime:E", "DEBUG:V", "*:S",
+            "flutter:V", "AllMoDiary:V", "AndroidRuntime:E", "DEBUG:V", "*:S",
         ).redirectErrorStream(true).start()
         val out = process.inputStream.bufferedReader().use { it.readText() }
         process.waitFor()

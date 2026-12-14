@@ -49,10 +49,12 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && _started) {
-      AppLog.info('app.resumed');
-      unawaited(_background());
-    }
+    if (state != AppLifecycleState.resumed) return;
+    // On the first-launch and the forced-update page too, where someone may stay for long.
+    unawaited(ref.read(housekeepingProvider).onReturn());
+    if (!_started) return;
+    AppLog.info('app.resumed');
+    unawaited(_background());
   }
 
   /// The daily check and the sync; neither ever shows a Google screen by itself.

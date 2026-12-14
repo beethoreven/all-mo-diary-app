@@ -77,6 +77,9 @@ class Media extends Table {
   TextColumn get kind => text().withDefault(const Constant('image'))();
   BoolColumn get hasLocal => boolean().withDefault(const Constant(true))();
   TextColumn get cloudFileId => text().nullable()();
+
+  /// What the cloud reported when the file went up, null when it reported nothing. ★ Nothing is decided
+  /// by it: the cloud is asked again before a phone's copy is deleted (SyncEngine._cloudCopy).
   TextColumn get cloudMd5 => text().nullable()();
   IntColumn get createdAt => integer()();
 
@@ -119,7 +122,7 @@ class AppDb extends _$AppDb {
         onUpgrade: (m, from, to) async {
           if (from < 2) {
             // Version 2 (cloud) added the table of image files. Existing image files get rows on
-            // first use (Store.adoptImageFiles), so nothing written by version 1 is lost.
+            // first use (Store.recordLocalFiles), so nothing written by version 1 is lost.
             await m.createTable(media);
           } else if (from < 3) {
             // Version 3 (videos): the table of image files also holds videos, so it is renamed

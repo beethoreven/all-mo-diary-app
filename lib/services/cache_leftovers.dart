@@ -21,7 +21,7 @@ import '../core/log.dart';
 /// clean up. Only things inside the cache folder are ever removed, and Android may clear that folder
 /// at any time anyway; the user's own file is never touched.
 ///
-/// The two layouts are the plugins' own (android_file_picker 2.1.5, image_picker_android 0.8.13):
+/// The two layouts are the plugins' own (android_file_picker 2.2.2, image_picker_android 0.8.13):
 /// check them when upgrading either.
 class CacheLeftovers {
   const CacheLeftovers([this._cache]);
@@ -67,8 +67,9 @@ class CacheLeftovers {
   }
 
   /// Removes what earlier runs left behind: the pickers' copies and the scratch folder of an export
-  /// or import. For start-up, when no picker is open and nothing is being transferred. Never throws.
-  Future<void> sweep() async {
+  /// or import. For start-up, when no picker is open and nothing is being transferred; at any other
+  /// time only with [olderThan], so that nothing in use is among them. Never throws.
+  Future<void> sweep({Duration? olderThan}) async {
     try {
       final root = await _root();
       if (!await root.exists()) return;
@@ -85,6 +86,7 @@ class CacheLeftovers {
         final name = p.basename(entry.path);
         if (name != transferFolder && name != _filePickerFolder && !_uuid.hasMatch(name)) continue;
         try {
+          if (olderThan != null && DateTime.now().difference((await entry.stat()).modified) <= olderThan) continue;
           await entry.delete(recursive: true);
           removed++;
         } on FileSystemException {

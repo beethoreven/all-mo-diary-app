@@ -15,6 +15,7 @@ import '../services/drive_store.dart';
 import '../services/export_service.dart';
 import '../services/feedback_service.dart';
 import '../services/font_manager.dart';
+import '../services/housekeeping.dart';
 import '../services/image_service.dart';
 import '../services/network.dart';
 import '../services/sync_engine.dart';
@@ -56,6 +57,13 @@ final diagnosticsProvider =
 
 /// Downloaded fonts (files/fonts/); replaced in main() with the real folder.
 final fontManagerProvider = Provider<FontManager>((ref) => FontManager(Directory('${Directory.systemTemp.path}/amd_fonts')));
+
+/// Cleans up temporary files; replaced in main() with the one that already ran at start-up.
+final housekeepingProvider = Provider<Housekeeping>((ref) => Housekeeping(
+      store: ref.watch(storeProvider),
+      fonts: ref.watch(fontManagerProvider),
+      diagnostics: ref.watch(diagnosticsProvider),
+    ));
 
 /// The app's version (x.y.z) and build number, read once at start-up in main().
 final appVersionProvider = Provider<String>((ref) => '0.0.0');

@@ -61,22 +61,18 @@ class FakeCloud implements CloudStore {
     return e.toCloud(fileId);
   }
 
-  /// Folders created so far (folder() creates, findFolder() only looks).
+  /// Folders created so far.
   final Set<String> folders = {};
 
   @override
   Future<String> folder(List<String> path) async {
     _check();
-    final id = 'folder:${path.join('/')}';
+    var id = 'folder:${path.join('/')}';
+    while (trashedFolders.contains(id)) {
+      id = '$id (new)';
+    }
     folders.add(id);
     return id;
-  }
-
-  @override
-  Future<String?> findFolder(List<String> path) async {
-    _check();
-    final id = 'folder:${path.join('/')}';
-    return folders.contains(id) ? id : null;
   }
 
   /// Downloads wait for this (when set) before writing: lets a test hold one download open.
@@ -88,8 +84,42 @@ class FakeCloud implements CloudStore {
   /// Uploads arrive with their last byte changed (damaged on the way).
   bool corruptUploads = false;
 
+  /// The cloud tells no MD5 of the files in the user's folders.
+  bool tellsNoMd5 = false;
+
+  /// Ids of files the user moved to the trash: still found by id, no longer by name.
+  final Set<String> trashed = {};
+
+  /// Folders the user moved to the trash: what is uploaded into one is in the trash too, and they are no
+  /// longer found.
+  final Set<String> trashedFolders = {};
+
+  /// Files the cloud gives no answer about when asked, nor deletes, with the kind of error
+  /// (CloudError.kind).
+  final Map<String, String> refuses = {};
+
+  /// What happens while the cloud is being asked about a file.
+  Future<void> Function(String fileId)? beforeAnswer;
+
+  /// How often [metadata] was asked.
+  int asked = 0;
+
+  CloudFile _told(String id) {
+    final f = files[id]!.toCloud(id);
+    return CloudFile(
+        id: id,
+        name: f.name,
+        size: f.size,
+        md5: tellsNoMd5 ? null : f.md5,
+        trashed: trashed.contains(id) || trashedFolders.contains(files[id]!.folder),
+        props: f.props);
+  }
+
   /// Uploads wait for this (when set) before anything is stored; it may throw to fail one.
   Future<void> Function(String name)? beforeUpload;
+
+  /// The same once the file is stored, before the app is told.
+  Future<void> Function(String name)? beforeUploadAnswer;
 
   /// The most uploads that were under way at the same moment.
   int mostUploadsAtOnce = 0;
@@ -112,7 +142,8 @@ class FakeCloud implements CloudStore {
     if (corruptUploads && bytes.isNotEmpty) bytes[bytes.length - 1] ^= 1;
     final id = _id();
     files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId);
-    return files[id]!.toCloud(id);
+    await beforeUploadAnswer?.call(name);
+    return _told(id);
   }
 
   @override
@@ -134,15 +165,20 @@ class FakeCloud implements CloudStore {
   @override
   Future<CloudFile?> metadata(String fileId) async {
     _check();
-    final e = files[fileId];
-    return e?.toCloud(fileId);
+    asked++;
+    await beforeAnswer?.call(fileId);
+    final refusal = refuses[fileId];
+    if (refusal != null) throw CloudError(refusal, '問不到這個檔案');
+    return files.containsKey(fileId) ? _told(fileId) : null;
   }
 
   @override
-  Future<CloudFile?> findByName(String folderId, String name) async {
+  Future<CloudFile?> findByName(String name) async {
     _check();
     for (final e in files.entries) {
-      if (!e.value.appData && e.value.folder == folderId && e.value.name == name) return e.value.toCloud(e.key);
+      if (e.value.appData || e.value.name != name) continue;
+      final found = _told(e.key);
+      if (!found.trashed) return found;
     }
     return null;
   }
@@ -150,6 +186,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<void> delete(String fileId) async {
     _check();
+    if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
     files.remove(fileId);
   }
 }

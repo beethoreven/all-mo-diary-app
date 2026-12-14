@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -70,7 +71,7 @@ class BodyEditor extends StatelessWidget {
             expands: true,
             customStyles: styles,
             showCursor: !controller.readOnly,
-            embedBuilders: [_ImageEmbedBuilder(media.image), _VideoEmbedBuilder(media)],
+            embedBuilders: [_ImageEmbedBuilder(media), _VideoEmbedBuilder(media)],
             unknownEmbedBuilder: const _UnknownEmbedBuilder(),
           ),
         ),
@@ -102,9 +103,9 @@ class _PointScaler extends TextScaler {
 /// Draws a diary image at its stored size (it was shrunk to 1/3 of this screen's height), never
 /// wider than the paper. Tapping opens it full screen where it can be zoomed.
 class _ImageEmbedBuilder extends EmbedBuilder {
-  const _ImageEmbedBuilder(this.resolve);
+  const _ImageEmbedBuilder(this.media);
 
-  final Future<File?> Function(String id) resolve;
+  final MediaSource media;
 
   @override
   String get key => DiaryBody.imageType;
@@ -124,7 +125,8 @@ class _ImageEmbedBuilder extends EmbedBuilder {
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: ref.width / dpr),
-        child: AspectRatio(aspectRatio: ref.width / ref.height, child: _DiaryImage(id: ref.id, resolve: resolve)),
+        child: AspectRatio(
+            aspectRatio: ref.width / ref.height, child: _DiaryImage(key: ValueKey(ref.id), id: ref.id, media: media)),
       ),
     );
   }
@@ -162,8 +164,9 @@ class _VideoEmbedBuilder extends EmbedBuilder {
             label: '播放影片，長度 ${clockText(ref.durationMs)}',
             child: Stack(fit: StackFit.expand, children: [
               _DiaryImage(
+                key: ValueKey(ref.coverId),
                 id: ref.coverId,
-                resolve: media.image,
+                media: media,
                 // Whatever the cover shows (the picture, or that it needs the network), a tap plays.
                 onTap: () => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
                   fullscreenDialog: true,
@@ -237,28 +240,51 @@ class _UnknownEmbedBuilder extends EmbedBuilder {
 
 /// One image. When it's only in the cloud and can't be fetched now, a box of the same size says so;
 /// it stays in the text (moving with it) and appears once online.
+///
+/// ★ In a diary it needs a key made of its id: the editor gives its lines none, so when an image is taken
+///   out (or a line is added above) Flutter would hand this one's state, with the file it looked up, to
+///   the next image, which then shows the wrong picture.
 class _DiaryImage extends StatefulWidget {
-  const _DiaryImage({required this.id, required this.resolve, this.onTap});
+  const _DiaryImage({super.key, required this.id, required this.media, this.onTap, this.shown, this.fullScreen = false});
 
   final String id;
-  final Future<File?> Function(String id) resolve;
+  final MediaSource media;
+
+  /// The file it is being shown from already, on the page this one was opened from. It is still in memory
+  /// there, so it shows even when the file is gone by now and there is no network.
+  final File? shown;
 
   /// What a tap does instead of opening the image (or retrying) — a video's cover plays the video.
   /// The image is looked up again afterwards when it couldn't be shown before.
   final Future<void> Function()? onTap;
+
+  /// On the black page a tap on the image opens: a tap there does nothing more.
+  final bool fullScreen;
 
   @override
   State<_DiaryImage> createState() => _DiaryImageState();
 }
 
 class _DiaryImageState extends State<_DiaryImage> {
-  late Future<File?> _file = widget.resolve(widget.id);
+  late Future<File?> _file = widget.shown == null ? widget.media.image(widget.id) : Future.value(widget.shown);
+
+  /// Whether a file that couldn't be drawn has been looked up again without being asked.
+  bool _lookedAgain = false;
 
   /// Looks the file up again. (A block body: setState must not be handed the lookup's Future.)
   void _retry() {
     setState(() {
-      _file = widget.resolve(widget.id);
+      _file = widget.media.image(widget.id);
     });
+  }
+
+  /// After [file] couldn't be drawn.
+  ///
+  /// ★ Flutter keeps a failed load in its image cache under the file's path, and would go on failing
+  ///   after the file is back: it has to be forgotten first.
+  Future<void> _retryAfter(File file) async {
+    await FileImage(file).evict();
+    if (mounted) _retry();
   }
 
   @override
@@ -268,11 +294,14 @@ class _DiaryImageState extends State<_DiaryImage> {
     // With a tap of its own (a video's cover), every state does that; a cover that couldn't be
     // shown is looked up again once the tap's screen is closed.
     final afterOther = other == null ? null : () => other().whenComplete(() => mounted ? _retry() : null);
+    final full = widget.fullScreen;
     Widget box(String text, {VoidCallback? onTap}) => GestureDetector(
           onTap: afterOther ?? onTap,
           child: ColoredBox(
-            color: paper.placeholderBox,
-            child: Center(child: Text(text, textAlign: TextAlign.center, style: TextStyle(color: paper.hint, fontSize: 12))),
+            color: full ? Colors.black : paper.placeholderBox,
+            child: Center(
+                child: Text(text,
+                    textAlign: TextAlign.center, style: TextStyle(color: full ? Colors.white70 : paper.hint, fontSize: 12))),
           ),
         );
     return FutureBuilder<File?>(
@@ -283,19 +312,28 @@ class _DiaryImageState extends State<_DiaryImage> {
         }
         final file = snap.data;
         if (file == null) {
-          return box(other == null ? '需要網路才能顯示\n（點一下重試）' : '需要網路才能顯示', onTap: _retry);
+          final why = widget.media.insteadOfImage(widget.id);
+          return box(other == null ? '$why\n（點一下重試）' : why, onTap: _retry);
         }
+        final image = Image.file(file, fit: BoxFit.contain, errorBuilder: (_, _, _) {
+          // The file found can go away before it is drawn: the sync deletes an uploaded image from the
+          // phone, and Android may clear the cache. Looked up again once by itself (the cloud has it);
+          // a file that is there and can't be drawn says so.
+          if (!_lookedAgain) {
+            _lookedAgain = true;
+            unawaited(_retryAfter(file));
+            return box('圖片載入中…');
+          }
+          return box(other == null ? '無法顯示這張圖片\n（點一下重試）' : '無法顯示這張圖片', onTap: () => _retryAfter(file));
+        });
+        if (full) return image;
         return GestureDetector(
           onTap: other ??
               () => Navigator.of(context).push(MaterialPageRoute<void>(
                     fullscreenDialog: true,
-                    builder: (_) => _ImageViewer(file: file),
+                    builder: (_) => _ImageViewer(id: widget.id, media: widget.media, shown: file),
                   )),
-          // The file found can go away while shown: the sync moves an uploaded image from the phone
-          // to the cache. Tapping looks it up again (cache or cloud).
-          child: Image.file(file,
-              fit: BoxFit.contain,
-              errorBuilder: (_, _, _) => box(other == null ? '無法顯示這張圖片\n（點一下重試）' : '無法顯示這張圖片', onTap: _retry)),
+          child: image,
         );
       },
     );
@@ -303,17 +341,23 @@ class _DiaryImageState extends State<_DiaryImage> {
 }
 
 class _ImageViewer extends StatelessWidget {
-  const _ImageViewer({required this.file});
+  const _ImageViewer({required this.id, required this.media, required this.shown});
 
-  final File file;
+  final String id;
+  final MediaSource media;
+  final File shown;
 
   @override
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: Colors.black,
-        appBar: AppBar(backgroundColor: Colors.black, foregroundColor: Colors.white, title: const Text('圖片')),
+        appBar: AppBar(
+            backgroundColor: Colors.black,
+            foregroundColor: Colors.white,
+            // The theme gives titles their own colour, which is dark in light mode.
+            title: const Text('圖片', style: TextStyle(color: Colors.white))),
         body: InteractiveViewer(
           maxScale: 5,
-          child: Center(child: Image.file(file, fit: BoxFit.contain)),
+          child: Center(child: _DiaryImage(id: id, media: media, shown: shown, fullScreen: true)),
         ),
       );
 }

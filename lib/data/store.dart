@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:drift/drift.dart';
 
 import '../core/constants.dart';
+import '../core/files.dart';
+import '../core/log.dart';
 import '../core/text.dart';
 import '../core/text.dart' as text_rules show newId;
 import '../core/time.dart';
@@ -43,10 +45,10 @@ class Store {
   /// files/videos/: one MP4 per video id.
   final Directory videosDir;
 
-  /// Cloud-only images downloaded for display.
+  /// cache/images/: cloud-only images downloaded for display.
   final Directory cacheDir;
 
-  /// Cloud-only videos downloaded for playing.
+  /// cache/videos/: cloud-only videos downloaded for playing.
   final Directory videoCacheDir;
 
   static String newId() => text_rules.newId();
@@ -148,14 +150,26 @@ class Store {
       }
       if (draftKey != null) await deleteDraft(draftKey);
     });
-    await cleanupMedia();
+    await _tidyUp();
     return (await (db.select(db.diaries)..where((t) => t.id.equals(id))).map(_diary).getSingle());
   }
 
   /// Deletes a diary: marks it deleted (kept as a tombstone for sync) and removes its images and videos.
   Future<void> delete(String id) async {
     await tombstone(id);
-    await cleanupMedia();
+    await _tidyUp();
+  }
+
+  /// Once a diary is saved or deleted: the images and videos it no longer uses.
+  ///
+  /// ★ Never fails. The diary is stored by now, and an error here would say that it isn't (saving it
+  ///   again would then find its day taken).
+  Future<void> _tidyUp() async {
+    try {
+      await cleanupMedia();
+    } catch (e) {
+      AppLog.warn('store.tidy_up_failed', {'type': e.runtimeType.toString()});
+    }
   }
 
   /// Marks a diary deleted and drops its draft, nothing else (the caller cleans up images and videos).
@@ -253,7 +267,7 @@ class Store {
 
   File mediaFile(String id, MediaKind kind) => File('${_dir(kind).path}/$id.${kind.ext}');
 
-  /// Downloads of cloud-only files (Android may clear it; they download again).
+  /// The download of a cloud-only file, see [dueCached] (Android may clear it too; it downloads again).
   File cachedMediaFile(String id, MediaKind kind) => File('${_cacheDir(kind).path}/$id.${kind.ext}');
 
   File imageFile(String id) => mediaFile(id, MediaKind.image);
@@ -275,72 +289,283 @@ class Store {
 
   Future<List<MediaRow>> mediaRows() => db.select(db.media).get();
 
-  Future<void> setMediaCloud(String id, {required String fileId, required String md5}) =>
-      (db.update(db.media)..where((t) => t.id.equals(id)))
-          .write(MediaCompanion(cloudFileId: Value(fileId), cloudMd5: Value(md5)));
+  /// Notes where a file is in the cloud. [md5] is what the cloud reported for its copy; null when it
+  /// reported none. false when the file has no row (any more).
+  Future<bool> setMediaCloud(String id, {required String fileId, required String? md5}) async =>
+      await (db.update(db.media)..where((t) => t.id.equals(id)))
+          .write(MediaCompanion(cloudFileId: Value(fileId), cloudMd5: Value(md5))) >
+      0;
 
   Future<void> setMediaLocal(String id, bool hasLocal) =>
       (db.update(db.media)..where((t) => t.id.equals(id))).write(MediaCompanion(hasLocal: Value(hasLocal)));
 
-  Future<void> forgetMediaCloud() =>
-      db.update(db.media).write(const MediaCompanion(cloudFileId: Value(null), cloudMd5: Value(null)));
+  /// Forgets where files are in the cloud: every file's place, or only that of [id].
+  Future<void> forgetMediaCloud([String? id]) {
+    final rows = db.update(db.media);
+    if (id != null) rows.where((t) => t.id.equals(id));
+    return rows.write(const MediaCompanion(cloudFileId: Value(null), cloudMd5: Value(null)));
+  }
+
+  /// Notes that an image or video is nowhere: not on the phone, and looked for in the cloud in vain.
+  Future<void> markLost(String id, MediaKind kind) async {
+    await addMedia(id, kind);
+    await forgetMediaCloud(id);
+    await setMediaLocal(id, false);
+  }
 
   Future<void> deleteMediaRow(String id) => (db.delete(db.media)..where((t) => t.id.equals(id))).go();
 
+  /// The bodies of the live diaries and of the drafts.
+  ///
+  /// ★ Both as of the same moment. Saving a diary moves its text out of the draft: read one after the
+  ///   other, a new diary could be in neither, and its images would count as unused.
+  Future<({List<String> diaries, List<String> drafts})> _bodies() => db.transaction(() async => (
+        diaries: [for (final r in await _alive().get()) r.body],
+        drafts: [for (final d in await db.select(db.drafts).get()) d.body],
+      ));
+
   /// Image and video ids used by live diaries and by drafts.
   Future<({Set<String> diaries, Set<String> drafts})> usedMediaIds() async {
-    final diaries = <String>{}, drafts = <String>{};
-    for (final r in await _alive().get()) {
-      diaries.addAll(DiaryBody.mediaIds(r.body));
-    }
-    for (final d in await db.select(db.drafts).get()) {
-      drafts.addAll(DiaryBody.mediaIds(d.body));
-    }
-    return (diaries: diaries, drafts: drafts);
+    final bodies = await _bodies();
+    return (
+      diaries: {for (final body in bodies.diaries) ...DiaryBody.mediaIds(body)},
+      drafts: {for (final body in bodies.drafts) ...DiaryBody.mediaIds(body)},
+    );
   }
 
-  /// Gives a row to image files that have none (files written before the table existed; there were
-  /// no videos then).
-  Future<void> adoptImageFiles() async {
-    if (!await imagesDir.exists()) return;
-    final known = {for (final r in await mediaRows()) r.id};
-    await for (final entity in imagesDir.list()) {
-      if (entity is! File || !entity.path.endsWith('.jpg')) continue;
-      final id = entity.uri.pathSegments.last.replaceAll('.jpg', '');
-      if (!known.contains(id)) await addImage(id);
+  /// Every image and video a live diary or a draft uses.
+  Future<Map<String, MediaKind>> mediaInUse() async {
+    final bodies = await _bodies();
+    return {
+      for (final body in bodies.diaries.followedBy(bodies.drafts)) ...{
+        for (final id in DiaryBody.imageIds(body)) id: MediaKind.image,
+        for (final id in DiaryBody.videoIds(body)) id: MediaKind.video,
+      },
+    };
+  }
+
+  /// Makes the table say what really is in files/images and files/videos: a file without a row gets
+  /// one (images written before the table existed, an import the app was closed during), and a row
+  /// that says "only in the cloud" although the file is here is corrected (the app was closed while
+  /// bringing it back). Otherwise the sync would never upload such a file, or never free it.
+  Future<void> recordLocalFiles() async {
+    final known = {for (final r in await mediaRows()) r.id: r};
+    for (final kind in MediaKind.values) {
+      for (final (id, _) in await _mediaIn(_dir(kind), kind)) {
+        final row = known[id];
+        if (row == null) {
+          await addMedia(id, kind);
+        } else if (!row.hasLocal) {
+          await setMediaLocal(id, true);
+        }
+      }
     }
   }
 
   /// Deletes phone copies of images and videos no live diary or draft uses. Files touched in the last
   /// minute are kept: the editor may hold a just-added one that isn't in a draft yet. Rows of files
   /// that also have a cloud copy stay: the sync deletes the cloud copy, then the row.
-  Future<void> cleanupMedia() async {
-    final used = await usedMediaIds();
-    final keep = {...used.diaries, ...used.drafts};
-    final rows = {for (final r in await mediaRows()) r.id: r};
-    final cutoff = DateTime.now().subtract(const Duration(minutes: 1));
-    final abandoned = DateTime.now().subtract(const Duration(hours: 1));
+  ///
+  /// Files in the cache folder that nothing uses go too, however new they are.
+  ///
+  /// ★ Not for a moment when a diary may be open for editing (returning to the app, a sync pass, the end
+  ///   of an import): an image taken out of the text is in no draft any more, but undo can still bring
+  ///   it back. With [onlyOld] it is safe then too: it leaves everything that was added or looked at
+  ///   within [Timing.cacheKeep], as what an open diary shows was.
+  Future<void> cleanupMedia({bool onlyOld = false}) async {
+    final cutoff = DateTime.now().subtract(onlyOld ? Timing.cacheKeep : const Duration(minutes: 1));
+    final abandoned = DateTime.now().subtract(Timing.partAbandoned);
+    // ★ The folders first, then what is in use: a file that came after this list isn't touched, and
+    //   whatever came before is in a diary or a draft by the time they are read, or too new. Their
+    //   times are read now for the same reason: an imported one gets an old time once a diary uses it
+    //   (markUnseen), and must not look unused and old because of it.
+    final files = <(MediaKind, File, DateTime)>[];
     for (final kind in MediaKind.values) {
-      final dir = _dir(kind);
-      if (!await dir.exists()) continue;
-      final suffix = '.${kind.ext}';
-      await for (final entity in dir.list()) {
-        if (entity is File && entity.path.endsWith('.part')) {
+      for (final file in await _filesIn(_dir(kind))) {
+        try {
+          files.add((kind, file, await file.lastModified()));
+        } on FileSystemException {
+          // Gone meanwhile: an import or a download under way gave its `.part` file the final name.
+        }
+      }
+    }
+    final cached = [
+      for (final kind in MediaKind.values)
+        for (final (id, file) in await _mediaIn(_cacheDir(kind), kind)) (id, kind, file),
+    ];
+    final keep = (await mediaInUse()).keys.toSet();
+    for (final (kind, file, modified) in files) {
+      try {
+        if (file.path.endsWith('.part')) {
           // Left by a download back to the phone (SyncEngine._bringBack) or by shrinking a video
           // (VideoService.add) that the app was closed during.
-          if ((await entity.lastModified()).isBefore(abandoned)) await entity.delete();
+          if (modified.isBefore(abandoned)) await file.delete();
           continue;
         }
-        if (entity is! File || !entity.path.endsWith(suffix)) continue;
-        final name = entity.uri.pathSegments.last;
-        final id = name.substring(0, name.length - suffix.length);
-        if (keep.contains(id)) continue;
-        if ((await entity.lastModified()).isAfter(cutoff)) continue;
-        await entity.delete();
-        final row = rows[id];
-        if (row != null && row.cloudFileId == null) await deleteMediaRow(id);
-        if (row != null && row.cloudFileId != null) await setMediaLocal(id, false);
+        final id = _idOf(file, kind);
+        if (id == null || keep.contains(id)) continue;
+        if (modified.isAfter(cutoff)) continue;
+        await file.delete();
+        // ★ Whether the cloud has it is asked in the statement itself: an upload may be writing that into
+        //   the row right now, and a row deleted after that would leave the cloud's copy there for good.
+        await (db.delete(db.media)..where((t) => t.id.equals(id) & t.cloudFileId.isNull())).go();
+        await setMediaLocal(id, false);
+      } on FileSystemException {
+        // Gone meanwhile.
       }
+    }
+    for (final (id, kind, file) in cached) {
+      // The phone's own copy is always used first.
+      if (keep.contains(id) && !await mediaFile(id, kind).exists()) continue;
+      if (onlyOld && !await isDue(id, kind)) continue;
+      await deleteIfThere(file);
+    }
+  }
+
+  // ── Copies of images and videos that are in the cloud ──────
+  //
+  // What was just uploaded, and what was downloaded to be looked at, stays in the cache folder for a
+  // while. Android clears that folder when storage runs low, or when the app wasn't opened for months;
+  // that is no end to rely on, so the app ends these files itself. It goes by the files in the folder,
+  // not by the media table: a file another phone uploaded has no row here.
+
+  /// Notes that the phone's file of an image or video is being looked at now (its modified time is
+  /// when it was added or last looked at). false when it isn't there any more.
+  Future<bool> markSeen(File file) async {
+    try {
+      await file.setLastModified(DateTime.now());
+      return true;
+    } on FileSystemException {
+      return file.exists();
+    }
+  }
+
+  /// Notes that nobody has looked at the phone's own file: it came in with many others (an import, the
+  /// cloud switch turned off). Once the cloud has it, it doesn't stay for a while like one just added.
+  Future<void> markUnseen(String id, MediaKind kind) async {
+    try {
+      await mediaFile(id, kind).setLastModified(DateTime(2000));
+    } on FileSystemException {
+      // Gone, or it keeps its time: then it stays a while after all.
+    }
+  }
+
+  /// Gives up the phone's own file, which the cloud has: it becomes a cached one, or goes at once when
+  /// nobody has looked at it for [Timing.cacheKeep].
+  ///
+  /// A move, so no room is needed: a full phone is what the cloud switch is turned on for. Where the
+  /// cache folder is storage of its own and nothing can be moved there, the file just goes.
+  Future<void> giveUpOwn(String id, MediaKind kind) async {
+    final own = mediaFile(id, kind), cached = cachedMediaFile(id, kind);
+    try {
+      if (DateTime.now().difference(await own.lastModified()) <= Timing.cacheKeep) {
+        await cached.parent.create(recursive: true);
+        await own.rename(cached.path);
+      }
+    } on FileSystemException catch (e) {
+      AppLog.warn('store.not_kept_cached', {'type': e.runtimeType.toString()});
+    }
+    if (await own.exists()) await own.delete();
+    await setMediaLocal(id, false);
+  }
+
+  /// The cached images and videos nobody has looked at for [Timing.cacheKeep].
+  ///
+  /// ★ Being old is no reason to delete one that a diary uses: it may be the last copy there is. The
+  ///   sync asks the cloud first (SyncEngine).
+  Future<List<(String id, MediaKind kind)>> dueCached() async {
+    final now = DateTime.now();
+    final due = <(String, MediaKind)>[];
+    for (final kind in MediaKind.values) {
+      for (final (id, file) in await _mediaIn(_cacheDir(kind), kind)) {
+        try {
+          final unseen = now.difference(await file.lastModified());
+          if (unseen > Timing.cacheKeep) due.add((id, kind));
+          // The phone's clock was ahead then: counts from now, or it would stay until that day.
+          if (unseen < const Duration(minutes: -1)) await file.setLastModified(now);
+        } on FileSystemException {
+          // Gone meanwhile.
+        }
+      }
+    }
+    return due;
+  }
+
+  /// Whether that (still) holds for one of them: somebody may have opened it since.
+  Future<bool> isDue(String id, MediaKind kind) async {
+    try {
+      return DateTime.now().difference(await cachedMediaFile(id, kind).lastModified()) > Timing.cacheKeep;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  Future<void> dropCached(String id, MediaKind kind) => deleteIfThere(cachedMediaFile(id, kind));
+
+  /// Gives the phone a file of its own from the cached one. false when none is cached. With [move] the
+  /// cached one is gone afterwards, and no room is needed for a second one. Without, it stays until the
+  /// next clean-up ([cleanupMedia]).
+  Future<bool> takeFromCache(String id, MediaKind kind, {bool move = false}) async {
+    final cached = cachedMediaFile(id, kind), own = mediaFile(id, kind);
+    if (!await cached.exists()) return false;
+    await own.parent.create(recursive: true);
+    if (move) {
+      try {
+        await cached.rename(own.path);
+        await addMedia(id, kind);
+        return true;
+      } on FileSystemException {
+        // Android may count the cache folder as storage of its own, where nothing moves out of.
+      }
+    }
+    // Under a temporary name until it is whole, like every other file that comes in.
+    final part = File('${own.path}.${newId()}.part');
+    try {
+      await cached.copy(part.path);
+      await part.rename(own.path);
+    } on PathNotFoundException {
+      return false; // Android cleared the folder just now.
+    } finally {
+      await deleteIfThere(part);
+    }
+    await addMedia(id, kind);
+    if (move) await deleteIfThere(cached);
+    return true;
+  }
+
+  /// Deletes what downloads left in the cache folder that the app was closed during.
+  Future<void> dropAbandonedDownloads() async {
+    final abandoned = DateTime.now().subtract(Timing.partAbandoned);
+    for (final kind in MediaKind.values) {
+      for (final file in await _filesIn(_cacheDir(kind))) {
+        if (!file.path.endsWith('.part')) continue;
+        try {
+          if ((await file.lastModified()).isBefore(abandoned)) await file.delete();
+        } on FileSystemException {
+          // Gone meanwhile: a download got its final name, or Android cleared the folder.
+        }
+      }
+    }
+  }
+
+  /// The images or videos in [dir] with their ids. Not the `.part` files of work under way.
+  static Future<List<(String id, File file)>> _mediaIn(Directory dir, MediaKind kind) async => [
+        for (final file in await _filesIn(dir))
+          if (_idOf(file, kind) case final id?) (id, file),
+      ];
+
+  /// The id an image or video file is named after; null when it isn't one.
+  static String? _idOf(File file, MediaKind kind) {
+    final name = file.uri.pathSegments.last, suffix = '.${kind.ext}';
+    return name.endsWith(suffix) ? name.substring(0, name.length - suffix.length) : null;
+  }
+
+  /// The files in [dir]; none when it isn't there.
+  static Future<List<File>> _filesIn(Directory dir) async {
+    try {
+      return [await for (final e in dir.list(followLinks: false)) if (e is File) e];
+    } on FileSystemException {
+      return const [];
     }
   }
 }

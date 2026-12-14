@@ -208,7 +208,8 @@ class FeedbackService {
     var logs = await AppLog.recent();
     final logcat = AppLog.redact(await PlatformInfo.logcat(FeedbackSpec.logcatLines), maxLength: null);
     final exits = await PlatformInfo.exitReasons();
-    final crashFile = File(p.join(diagnostics.noBackupDir, 'last_native_crash.txt'));
+    await diagnostics.pruneCrashText();
+    final crashFile = diagnostics.crashText;
     final nativeCrash = await crashFile.exists() ? AppLog.redact(await crashFile.readAsString(), maxLength: null) : null;
     final traces = [
       for (final e in exits) e['trace'] is String ? AppLog.redact(e['trace'] as String, maxLength: null) : null,

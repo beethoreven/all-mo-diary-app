@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:allmodiary/core/constants.dart';
 import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
@@ -35,7 +36,7 @@ class _Phone {
   final SyncEngine sync;
   final Directory dir;
 
-  static Future<_Phone> create(FakeCloud cloud, {String sub = 'u1'}) async {
+  static Future<_Phone> create(FakeCloud cloud, {String sub = 'u1', Duration? imageLimit, Duration? videoLimit}) async {
     final dir = Directory.systemTemp.createTempSync('amd_sync_');
     final store = Store(AppDb(NativeDatabase.memory()),
         imagesDir: Directory('${dir.path}/images'), cacheDir: Directory('${dir.path}/cache'));
@@ -44,7 +45,25 @@ class _Phone {
     final auth = AuthService(storage);
     await auth.init();
     return _Phone._(
-        store, SyncEngine(store: store, auth: auth, cloud: ({required interactive}) => cloud, onWifi: () async => onWifi), dir);
+        store,
+        SyncEngine(
+            store: store,
+            auth: auth,
+            cloud: ({required interactive}) => cloud,
+            onWifi: () async => onWifi,
+            imageLimit: imageLimit ?? ImageSpec.loadTimeout,
+            videoLimit: videoLimit ?? VideoSpec.loadTimeout),
+        dir);
+  }
+
+  /// Every file on this phone (the database is in memory).
+  List<File> get files => dir.listSync(recursive: true).whereType<File>().toList();
+
+  /// The phone as it is [time] later: every file was last touched that much earlier.
+  Future<void> later(Duration time) async {
+    for (final f in files) {
+      await f.setLastModified((await f.lastModified()).subtract(time));
+    }
   }
 
   Future<void> dispose() async {
@@ -162,11 +181,14 @@ void main() {
     expect(cloud.files.values.where((f) => f.name.startsWith('amd_diary_')), hasLength(2));
   });
 
-  Future<String> addImage(_Phone p) async {
+  /// An image added to the phone, some weeks ago unless [justNow]: the cloud switch was off, or there was
+  /// no Wi‑Fi. One that old doesn't stay on the phone once the cloud has it.
+  Future<String> addImage(_Phone p, {bool justNow = false}) async {
     final id = Store.newId();
     final f = p.store.imageFile(id);
     await f.parent.create(recursive: true);
     await f.writeAsBytes(List.generate(2000, (i) => i % 251));
+    if (!justNow) await f.setLastModified(DateTime.now().subtract(const Duration(days: 30)));
     await p.store.addImage(id);
     return id;
   }
@@ -179,7 +201,9 @@ void main() {
     expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
     expect(await a.store.imageFile(id).exists(), isFalse, reason: 'freed on the phone');
     expect((await a.store.mediaRow(id))!.hasLocal, isFalse);
-    expect(await a.sync.resolveImage(id), isNotNull, reason: 'still shows (cached copy)');
+    expect(a.files, isEmpty, reason: 'no copy stays anywhere on the phone');
+    final again = await a.sync.resolveImage(id);
+    expect(await again!.readAsBytes(), List.generate(2000, (i) => i % 251), reason: 'downloaded again to be shown');
 
     await b.sync.setDiariesOn(true);
     final shown = await b.sync.resolveImage(id);
@@ -288,7 +312,6 @@ void main() {
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
-    await a.store.cachedImageFile(id).delete();
     await a.sync.setMediaOn(false);
     expect(await a.store.imageFile(id).exists(), isTrue);
     expect((await a.store.mediaRow(id))!.hasLocal, isTrue);
@@ -296,14 +319,12 @@ void main() {
   });
 
   test('a sync pass started while turning images off waits, so no image ends up only in the cloud', () async {
-    final first = await addImage(a), second = await addImage(a);
+    final first = await addImage(a);
     await a.store.save(DiaryInput(day: day, title: '一', body: bodyWithImage(first)));
+    final second = await addImage(a);
     await a.store.save(DiaryInput(day: day.addDays(1), title: '二', body: bodyWithImage(second)));
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
-    for (final id in [first, second]) {
-      await a.store.cachedImageFile(id).delete(); // so turning off has to download them
-    }
     final gate = Completer<void>();
     var downloads = 0;
     cloud.beforeDownload = (_) async {
@@ -318,9 +339,7 @@ void main() {
     await a.sync.syncNow();
     gate.complete();
     await off;
-    while (a.sync.state == SyncState.running) {
-      await Future<void>.delayed(const Duration(milliseconds: 1));
-    }
+    await a.sync.whenIdle(); // the pass that was asked for meanwhile
     expect(await a.sync.mediaOn, isFalse);
     for (final id in [first, second]) {
       expect(await a.store.imageFile(id).exists(), isTrue, reason: 'image $id must be on the phone');
@@ -333,7 +352,6 @@ void main() {
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
-    await a.store.cachedImageFile(id).delete();
     cloud.failDownloadsHalfway = true;
     await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
     expect(await a.store.imageFile(id).exists(), isFalse,
@@ -365,13 +383,17 @@ void main() {
   });
 
   /// A video with its cover on phone [p]; returns the body that embeds it.
-  Future<({VideoRef ref, String body})> addVideo(_Phone p) async {
+  /// A video added like [addImage].
+  Future<({VideoRef ref, String body})> addVideo(_Phone p, {bool justNow = false}) async {
     final ref = VideoRef(id: Store.newId(), coverId: Store.newId(), width: 10, height: 10, durationMs: 4000);
     final video = p.store.videoFile(ref.id), cover = p.store.imageFile(ref.coverId);
     await video.parent.create(recursive: true);
     await cover.parent.create(recursive: true);
     await video.writeAsBytes(List.generate(70000, (i) => i % 253));
     await cover.writeAsBytes(List.generate(900, (i) => i % 247));
+    for (final f in [video, cover]) {
+      if (!justNow) await f.setLastModified(DateTime.now().subtract(const Duration(days: 30)));
+    }
     await p.store.addVideo(ref.id);
     await p.store.addImage(ref.coverId);
     final body = jsonEncode([
@@ -395,7 +417,8 @@ void main() {
     expect(await a.store.videoFile(v.ref.id).exists(), isFalse, reason: 'freed on the phone');
     expect(await a.store.imageFile(v.ref.coverId).exists(), isFalse);
     expect((await a.store.mediaRow(v.ref.id))!.hasLocal, isFalse);
-    expect(await a.sync.resolveVideo(v.ref.id), isNotNull, reason: 'still plays (cached copy)');
+    expect(a.files, isEmpty, reason: 'no copy stays anywhere on the phone');
+    expect(await a.sync.resolveVideo(v.ref.id), isNotNull, reason: 'downloaded again to be played');
 
     await b.sync.setDiariesOn(true);
     // Showing the diary only needs the cover.
@@ -438,8 +461,6 @@ void main() {
     await a.store.save(DiaryInput(day: day, title: '影片', body: v.body));
     await a.sync.setDiariesOn(true);
     await a.sync.setMediaOn(true);
-    await a.store.cachedVideoFile(v.ref.id).delete();
-    await a.store.cachedImageFile(v.ref.coverId).delete();
     await a.sync.setMediaOn(false);
     expect(await a.store.videoFile(v.ref.id).readAsBytes(), List.generate(70000, (i) => i % 253));
     expect(await a.store.imageFile(v.ref.coverId).exists(), isTrue);
@@ -467,6 +488,835 @@ void main() {
     expect(await b.sync.resolveVideo(v.ref.id), isNull);
     cloud.offline = false;
     expect(await b.sync.resolveVideo(v.ref.id), isNotNull);
+  });
+
+  // ── The phone's copy goes only when the cloud's is known to be whole ──
+
+  final bytes = List.generate(2000, (i) => i % 251);
+
+  /// One diary with one image on phone A, both switches on.
+  Future<String> oneImage() async {
+    final id = await addImage(a);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    return id;
+  }
+
+  /// The id of [name] in the cloud.
+  String inCloud(String name) => cloud.files.entries.singleWhere((e) => e.value.name == name).key;
+
+  test('the cloud tells no MD5: the phone keeps its copy until the cloud does, and uploads only once', () async {
+    cloud.tellsNoMd5 = true;
+    final id = await oneImage();
+    expect(a.sync.state, SyncState.ok);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes, reason: 'nothing says the cloud copy is whole');
+    await a.sync.syncNow();
+    expect(await a.store.imageFile(id).exists(), isTrue);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+
+    cloud.tellsNoMd5 = false;
+    await a.sync.syncNow();
+    expect(await a.store.imageFile(id).exists(), isFalse);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+  });
+
+  for (final (how, remove) in [
+    ('deleted', (String fileId) => cloud.files.remove(fileId)),
+    ('moved to the trash', (String fileId) => cloud.trashed.add(fileId)),
+  ]) {
+    test('switched off, $how in Drive by the user, switched on again: it uploads again', () async {
+      final id = await oneImage();
+      await a.sync.setMediaOn(false);
+      final old = inCloud('$id.jpg');
+      remove(old);
+      await a.sync.setMediaOn(true);
+      expect(a.sync.state, SyncState.ok);
+      final now = (await a.store.mediaRow(id))!.cloudFileId!;
+      expect(now, isNot(old));
+      expect(cloud.files[now]!.bytes, bytes, reason: 'the phone had the only copy');
+      expect(await a.store.imageFile(id).exists(), isFalse, reason: 'in the cloud again, so freed');
+    });
+  }
+
+  test('only the file that is gone from Drive uploads again; the others keep their place', () async {
+    final gone = await oneImage(), there = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(there)));
+    await a.sync.syncNow();
+    await a.sync.setMediaOn(false);
+    final place = (await a.store.mediaRow(there))!.cloudFileId;
+    cloud.files.remove(inCloud('$gone.jpg'));
+    await a.sync.setMediaOn(true);
+    expect((await a.store.mediaRow(there))!.cloudFileId, place);
+    expect(cloud.files.values.where((f) => f.name == '$there.jpg'), hasLength(1));
+    expect(await a.sync.setMediaOn(false), 0);
+    expect(a.files, hasLength(2));
+  });
+
+  test('what has to upload again waits for Wi‑Fi like any other upload', () async {
+    final id = await oneImage();
+    await a.sync.setMediaOn(false);
+    cloud.files.remove(inCloud('$id.jpg'));
+    await a.store.setSetting(SyncKeys.mediaWifiOnly, '1');
+    onWifi = false;
+    await a.sync.setMediaOn(true);
+    expect(a.sync.heldForWifi, 1);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+    onWifi = true;
+    await a.sync.syncNow();
+    expect(cloud.files[inCloud('$id.jpg')]!.bytes, bytes);
+    expect(await a.store.imageFile(id).exists(), isFalse);
+  });
+
+  test('the cloud copy changed, or the cloud can\'t be asked: the phone keeps its copy', () async {
+    final id = await oneImage();
+    await a.sync.setMediaOn(false);
+    final entry = cloud.files[inCloud('$id.jpg')]!;
+    entry.bytes = [1, 2, 3];
+    await a.sync.setMediaOn(true);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+
+    entry.bytes = bytes;
+    cloud.offline = true;
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.error);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+    cloud.offline = false;
+    await a.sync.syncNow();
+    expect(await a.store.imageFile(id).exists(), isFalse);
+  });
+
+  test('an ordinary pass asks the cloud about no file', () async {
+    await oneImage();
+    await a.sync.syncNow();
+    expect(cloud.asked, 0);
+  });
+
+  test('freeing the phone\'s copy needs no room for another one', () async {
+    // A file where the cache folder would be: nothing can be written there, as on a full phone.
+    await File('${a.dir.path}/cache').writeAsString('');
+    final id = await oneImage();
+    expect(a.sync.state, SyncState.ok);
+    expect(await a.store.imageFile(id).exists(), isFalse);
+  });
+
+  test('closed while a file came back to the phone, before that was noted: the next pass frees it', () async {
+    final id = await oneImage();
+    await a.store.imageFile(id).writeAsBytes(bytes);
+    expect((await a.store.mediaRow(id))!.hasLocal, isFalse);
+    await a.sync.syncNow();
+    expect(await a.store.imageFile(id).exists(), isFalse);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+  });
+
+  test('closed right after the phone\'s copy was deleted, before that was noted: the next pass notes it', () async {
+    final id = await oneImage();
+    await a.store.setMediaLocal(id, true);
+    await a.sync.syncNow();
+    expect((await a.store.mediaRow(id))!.hasLocal, isFalse);
+  });
+
+  test('a file on the phone that the table doesn\'t know of uploads, videos too', () async {
+    final v = await addVideo(a);
+    await a.store.save(DiaryInput(day: day, title: '影片', body: v.body));
+    await a.store.deleteMediaRow(v.ref.id);
+    await a.store.deleteMediaRow(v.ref.coverId);
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    expect(inFolder('${v.ref.id}.mp4', SyncEngine.videoFolder), isTrue);
+    expect(inFolder('${v.ref.coverId}.jpg', SyncEngine.imageFolder), isTrue);
+    expect(a.files, isEmpty);
+  });
+
+  test('a video stays on the phone while it is played, and goes with the next pass', () async {
+    final v = await addVideo(a);
+    await a.store.save(DiaryInput(day: day, title: '影片', body: v.body));
+    await a.sync.setDiariesOn(true);
+    a.sync.playing.add(v.ref.id);
+    await a.sync.setMediaOn(true);
+    expect(a.sync.state, SyncState.ok);
+    expect(inFolder('${v.ref.id}.mp4', SyncEngine.videoFolder), isTrue);
+    expect(await a.store.videoFile(v.ref.id).exists(), isTrue);
+    expect(await a.store.imageFile(v.ref.coverId).exists(), isFalse, reason: 'only the video is in use');
+    a.sync.playing.remove(v.ref.id);
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    expect(cloud.files.values.where((f) => f.name == '${v.ref.id}.mp4'), hasLength(1), reason: 'not uploaded again');
+  });
+
+  /// A diary with one video on phone A, uploaded, then opened and played: cover and video are cached.
+  Future<VideoRef> watchedVideo() async {
+    final v = await addVideo(a);
+    await a.store.save(DiaryInput(day: day, title: '影片', body: v.body));
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    await a.sync.resolveImage(v.ref.coverId);
+    await a.sync.resolveVideo(v.ref.id);
+    expect(a.files, hasLength(2));
+    return v.ref;
+  }
+
+  // ── What was just added stays for a while, as what was downloaded does ──
+
+  test('what was just added stays at hand for 7 days once the cloud has it, then goes', () async {
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    final v = await addVideo(a, justNow: true);
+    await a.store.save(DiaryInput(day: day, title: '影片', body: v.body));
+    await a.sync.syncNow();
+    expect(inFolder('${v.ref.id}.mp4', SyncEngine.videoFolder), isTrue);
+    expect(a.files.map((f) => f.path).toSet(),
+        {a.store.cachedVideoFile(v.ref.id).path, a.store.cachedImageFile(v.ref.coverId).path},
+        reason: 'one copy, where it has an end');
+    expect((await a.store.mediaRow(v.ref.id))!.hasLocal, isFalse);
+
+    cloud.offline = true;
+    expect(await (await a.sync.resolveVideo(v.ref.id))!.readAsBytes(), List.generate(70000, (i) => i % 253));
+    cloud.offline = false;
+    await a.later(const Duration(days: 6));
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+    await a.later(const Duration(days: 2));
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    expect(cloud.files.values.where((f) => f.name.endsWith('.mp4')), hasLength(1));
+  });
+
+  test('an image looked at while it waited to be uploaded stays for a while too', () async {
+    final id = await addImage(a);
+    final other = await addImage(a);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '沒看的', body: bodyWithImage(other)));
+    await a.sync.resolveImage(id);
+    await a.sync.setMediaOn(true);
+    expect(a.files.map((f) => f.path), [a.store.cachedImageFile(id).path]);
+  });
+
+  test('turning the switch off and on again leaves nothing for a while: nobody looked at them', () async {
+    final id = await oneImage();
+    await a.sync.setMediaOn(false);
+    expect(await a.store.imageFile(id).exists(), isTrue);
+    await a.sync.setMediaOn(true);
+    expect(a.files, isEmpty);
+  });
+
+  test('however many are due, they all go with one pass', () async {
+    await a.sync.setDiariesOn(true);
+    final ids = [for (var i = 0; i < 450; i++) 'old$i'];
+    for (final id in ids) {
+      final f = a.store.cachedImageFile(id);
+      await f.parent.create(recursive: true);
+      await f.writeAsBytes([1]);
+      cloud.files['f$id'] = FakeEntry('$id.jpg', [1], {}, appData: false, folder: 'folder:全心日記/圖片');
+    }
+    await a.store.save(DiaryInput(
+        day: day,
+        title: '很多圖',
+        body: jsonEncode([
+          for (final id in ids) {'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}},
+          {'insert': '\n'},
+        ])));
+    await a.later(const Duration(days: 8));
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+  });
+
+  test('they go on time although the sync itself fails', () async {
+    final v = await watchedVideo();
+    await a.later(const Duration(days: 8));
+    final fresh = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '新的', body: bodyWithImage(fresh)));
+    cloud.beforeUpload = (_) async => throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
+    cloud.beforeList = () async => throw const CloudError('other', '雲端硬碟回應錯誤（500）');
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.error);
+    expect(await a.store.cachedVideoFile(v.id).exists(), isFalse);
+    expect(a.files.map((f) => f.path), [a.store.imageFile(fresh).path], reason: 'the cloud doesn\'t have this one');
+  });
+
+  // ── What was downloaded to be looked at has an end ──
+
+  test('a downloaded file goes after 7 days without being looked at; looking starts the 7 days again', () async {
+    final v = await watchedVideo();
+    await a.later(const Duration(days: 6));
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+    await a.sync.resolveImage(v.coverId); // the diary is opened, the video isn't played
+
+    await a.later(const Duration(days: 2));
+    await a.sync.syncNow();
+    expect(a.files.map((f) => f.path), [a.store.cachedImageFile(v.coverId).path]);
+
+    await a.later(const Duration(days: 6));
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    expect(await a.sync.resolveVideo(v.id), isNotNull, reason: 'the cloud still has it');
+  });
+
+  test('also with only the diaries in the cloud, as on a second phone', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.resolveImage(id);
+    await b.later(const Duration(days: 8));
+    await b.sync.syncNow();
+    expect(b.files, isEmpty);
+  });
+
+  test('a file last looked at while the phone\'s clock was ahead counts from now', () async {
+    final id = await oneImage();
+    final shown = (await a.sync.resolveImage(id))!;
+    await shown.setLastModified(DateTime.now().add(const Duration(days: 900)));
+    await a.sync.syncNow();
+    expect(await shown.exists(), isTrue);
+    await a.later(const Duration(days: 8));
+    await a.sync.syncNow();
+    expect(await shown.exists(), isFalse);
+  });
+
+  for (final (how, remove) in [
+    ('deleted', (String fileId) => cloud.files.remove(fileId)),
+    ('moved to the trash', (String fileId) => cloud.trashed.add(fileId)),
+  ]) {
+    test('when the cloud\'s copy was $how by the user, the download is the last one: it uploads again', () async {
+      final id = await oneImage();
+      await a.sync.resolveImage(id);
+      remove(inCloud('$id.jpg'));
+      await a.later(const Duration(days: 8));
+      await a.sync.syncNow();
+      expect(a.sync.state, SyncState.ok);
+      final now = (await a.store.mediaRow(id))!.cloudFileId!;
+      expect(cloud.files[now]!.bytes, bytes);
+      expect(cloud.trashed, isNot(contains(now)));
+      expect(a.files, isEmpty, reason: 'in the cloud again, so freed');
+    });
+  }
+
+  test('the last copy of another phone\'s image becomes this phone\'s own, also with the switch off', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.resolveImage(id);
+    cloud.files.remove(inCloud('$id.jpg'));
+    await b.later(const Duration(days: 8));
+    await b.sync.syncNow();
+    expect(b.files.map((f) => f.path), [b.store.imageFile(id).path]);
+    expect(await b.store.imageFile(id).readAsBytes(), bytes);
+  });
+
+  test('what 2.1.0 left: freed without asking the cloud, which had lost it; only the cache has it', () async {
+    final id = await oneImage();
+    await a.store.cacheDir.create(recursive: true);
+    await a.store.cachedImageFile(id).writeAsBytes(bytes);
+    cloud.files.remove(inCloud('$id.jpg'));
+    await a.later(const Duration(days: 30));
+    await a.store.cleanupMedia(); // the start after the update
+    expect(a.files, hasLength(1));
+    await a.sync.syncNow();
+    expect(cloud.files[inCloud('$id.jpg')]!.bytes, bytes);
+  });
+
+  test('while the cloud can\'t be asked, a download stays', () async {
+    await watchedVideo();
+    await a.later(const Duration(days: 8));
+    cloud.offline = true;
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+    cloud.offline = false;
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+  });
+
+  for (final kind in ['other', 'network']) {
+    test('a download that can\'t be ended ($kind) keeps nothing from being uploaded', () async {
+      final id = await oneImage();
+      await a.sync.resolveImage(id);
+      await a.later(const Duration(days: 8));
+      final later = await addImage(a);
+      await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(later)));
+      cloud.refuses[inCloud('$id.jpg')] = kind;
+      await a.sync.syncNow();
+      expect(a.sync.state, SyncState.ok);
+      expect(cloud.files.values.where((f) => f.name == '$later.jpg'), hasLength(1));
+      expect(await a.store.cachedImageFile(id).exists(), isTrue);
+    });
+  }
+
+  test('a download opened or played while the cloud is being asked about it stays', () async {
+    final v = await watchedVideo();
+    await a.later(const Duration(days: 8));
+    cloud.beforeAnswer = (_) async {
+      await a.sync.resolveImage(v.coverId); // the diary is opened
+      a.sync.playing.add(v.id);
+    };
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+  });
+
+  test('downloads end with both switches off too, without a sync showing', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.resolveImage(id);
+    await b.sync.setDiariesOn(false);
+    await b.later(const Duration(days: 8));
+    final states = <SyncState>[];
+    b.sync.addListener(() => states.add(b.sync.state));
+    await b.sync.syncNow();
+    expect(b.files, isEmpty);
+    expect(states, isNot(contains(SyncState.running)));
+    cloud.offline = true;
+    await b.sync.syncNow();
+    expect(states, isNot(contains(SyncState.error)));
+  });
+
+  test('one file the cloud gives no answer about doesn\'t keep the others from ending', () async {
+    final ids = [await oneImage()];
+    for (var i = 1; i < 8; i++) {
+      ids.add(await addImage(a));
+      await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(ids.last)));
+    }
+    await a.sync.syncNow();
+    for (final id in ids) {
+      await a.sync.resolveImage(id);
+    }
+    await a.later(const Duration(days: 8));
+    // Two of them, so that one is refused early in whatever order the folder is listed.
+    for (final id in ids.take(2)) {
+      cloud.refuses[inCloud('$id.jpg')] = 'other';
+    }
+    await a.sync.syncNow();
+    expect(a.files.map((f) => f.path).toSet(), {for (final id in ids.take(2)) a.store.cachedImageFile(id).path});
+  });
+
+  test('what the app was closed during downloading goes; a download under way stays', () async {
+    final half = File('${a.store.cacheDir.path}/${Store.newId()}.jpg.${Store.newId()}.part');
+    await half.parent.create(recursive: true);
+    await half.writeAsBytes([1, 2, 3]);
+    await a.store.dropAbandonedDownloads();
+    expect(await half.exists(), isTrue);
+    await a.later(const Duration(hours: 2));
+    await a.store.dropAbandonedDownloads();
+    expect(await half.exists(), isFalse);
+  });
+
+  test('a download the cloud only answers after it was given up on leaves nothing', () async {
+    final id = await oneImage();
+    final slow = await _Phone.create(cloud, imageLimit: const Duration(milliseconds: 50));
+    addTearDown(slow.dispose);
+    await slow.sync.setDiariesOn(true);
+    final answer = Completer<void>();
+    cloud.beforeDownload = (_) => answer.future;
+    expect(await slow.sync.resolveImage(id), isNull);
+    expect(slow.sync.notHad, {id: Fetched.unreachable}, reason: 'slow is not gone');
+    expect(slow.files, isEmpty);
+    answer.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(slow.files, isEmpty);
+  });
+
+  test('a diary deleted on this phone takes its downloads with it, whoever uploaded them, switch on or off', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    for (final phone in [a, b]) {
+      expect(await phone.sync.resolveImage(id), isNotNull);
+    }
+    await b.store.delete((await b.store.diaryOn(day))!.id);
+    expect(b.files, isEmpty);
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect(a.files, isEmpty, reason: 'the deletion reached the phone that uploaded it');
+  });
+
+  test('a change from another phone leaves the downloads alone: the diary may be open for editing', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    expect(await b.sync.resolveImage(id), isNotNull);
+    await a.store.save(DiaryInput(id: (await a.store.diaryOn(day))!.id, day: day, title: '圖拿掉了', body: DiaryBody.empty));
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    expect(b.files, hasLength(1));
+    await b.store.cleanupMedia(); // the next start, or saving something
+    expect(b.files, isEmpty);
+  });
+
+  test('a start: the download of an image the phone has its own copy of goes', () async {
+    final id = await addImage(a);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.store.cacheDir.create(recursive: true);
+    await a.store.cachedImageFile(id).writeAsBytes(bytes);
+    await a.store.cleanupMedia();
+    expect(a.files.map((f) => f.path), [a.store.imageFile(id).path]);
+  });
+
+  test('saving or deleting a diary leaves a download under way alone', () async {
+    final half = File('${a.store.cachedImageFile(Store.newId()).path}.${Store.newId()}.part');
+    await half.parent.create(recursive: true);
+    await half.writeAsBytes([1, 2, 3]);
+    final d = await a.store.save(DiaryInput(day: day, title: '無圖', body: DiaryBody.empty));
+    await a.store.delete(d.id);
+    expect(await half.exists(), isTrue);
+  });
+
+  test('diaries coming down leave alone what only a draft uses: it may be the last copy', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.resolveImage(id);
+    // Being edited on b while a deletes the diary, and with it the cloud's copy.
+    await b.store.saveDraft(key: 'edit:x', day: day.addDays(1), title: '', body: bodyWithImage(id));
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await a.sync.syncNow();
+    await b.later(const Duration(days: 8));
+    await b.sync.syncNow();
+    expect(await b.store.diaryOn(day), isNull);
+    expect(await b.store.imageFile(id).readAsBytes(), bytes, reason: 'the phone\'s own now');
+  });
+
+  test('diaries coming down leave alone an image just taken out of an open diary: undo can bring it back', () async {
+    await a.store.save(DiaryInput(day: day, title: '另一支手機寫的', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    final undone = await addImage(b); // in no diary and no draft any more
+    await b.later(const Duration(minutes: 5));
+    await b.sync.setDiariesOn(true);
+    expect((await b.store.diaryOn(day))!.title, '另一支手機寫的');
+    expect(await b.store.imageFile(undone).exists(), isTrue);
+  });
+
+  test('a video may take longer to download than an image', () async {
+    final v = await watchedVideo();
+    final slow = await _Phone.create(cloud,
+        imageLimit: const Duration(milliseconds: 20), videoLimit: const Duration(seconds: 20));
+    addTearDown(slow.dispose);
+    await slow.sync.setDiariesOn(true);
+    cloud.beforeDownload = (_) => Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(await slow.sync.resolveImage(v.coverId), isNull);
+    expect(await slow.sync.resolveVideo(v.id), isNotNull);
+  });
+
+  test('a download a draft uses stays although its diary is gone', () async {
+    final id = await oneImage();
+    final diary = (await a.store.diaryOn(day))!;
+    await a.sync.resolveImage(id);
+    await a.store.saveDraft(key: 'edit:other', day: day, title: '', body: bodyWithImage(id));
+    await a.store.delete(diary.id);
+    expect(a.files, hasLength(1));
+  });
+
+  // ── Getting everything back: switching off ──
+
+  test('turning the switch off leaves one copy on the phone, not two', () async {
+    final v = await watchedVideo();
+    expect(await a.sync.setMediaOn(false), 0);
+    expect(a.files.map((f) => f.path).toSet(), {a.store.videoFile(v.id).path, a.store.imageFile(v.coverId).path});
+  });
+
+  test('a video being played from the cache keeps its file while the switch is turned off', () async {
+    final v = await watchedVideo();
+    final played = a.store.cachedVideoFile(v.id);
+    a.sync.playing.add(v.id);
+    await a.sync.setMediaOn(false);
+    expect(await played.exists(), isTrue, reason: 'the player reads it again when the user moves about in it');
+    expect(await a.store.videoFile(v.id).exists(), isTrue);
+    a.sync.playing.remove(v.id);
+    await a.store.cleanupMedia(); // the next start
+    expect(a.files.map((f) => f.path).toSet(), {a.store.videoFile(v.id).path, a.store.imageFile(v.coverId).path});
+  });
+
+  test('turning it off brings back what another phone uploaded too; on again doesn\'t upload it twice', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.setMediaOn(true);
+    expect(await b.store.mediaRow(id), isNull);
+    expect(await b.sync.setMediaOn(false), 0);
+    expect(await b.store.imageFile(id).readAsBytes(), bytes);
+    expect((await b.store.mediaRow(id))!.hasLocal, isTrue);
+
+    await b.sync.setMediaOn(true);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+    expect(b.files, isEmpty);
+    expect(await b.store.mediaRow(id), isNull, reason: 'still the other phone\'s');
+  });
+
+  test('with the diaries not synced, each phone has a copy of its own in the cloud', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await b.sync.setMediaOn(true);
+    await b.sync.setDiariesOn(false);
+    await b.sync.setMediaOn(false);
+    await b.sync.setMediaOn(true);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(2));
+    await b.store.delete((await b.store.diaryOn(day))!.id);
+    await b.sync.syncNow();
+    expect(await a.sync.resolveImage(id), isNotNull, reason: 'phone A still has the diary');
+  });
+
+  test('one that the cloud lost doesn\'t keep the others from coming back, nor another account from being used', () async {
+    final first = await oneImage();
+    final second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    cloud.files.remove(inCloud('$first.jpg'));
+    expect(await a.sync.setMediaOn(false), 1);
+    expect(await a.sync.mediaOn, isFalse);
+    expect(await a.store.imageFile(second).readAsBytes(), bytes);
+    // What setDiariesOn/setMediaOn refuse while files are only in the other account's Drive.
+    await a.store.setSetting(SyncKeys.account, 'someone else');
+    await a.sync.setDiariesOn(true);
+    expect(a.sync.state, SyncState.ok);
+  });
+
+  test('another account is refused while images are only in the first one\'s Drive, whoever uploaded them', () async {
+    await oneImage();
+    await b.sync.setDiariesOn(true);
+    for (final phone in [a, b]) {
+      await phone.store.setSetting(SyncKeys.account, 'someone else');
+      await expectLater(phone.sync.setMediaOn(true), throwsA(isA<SyncProblem>()));
+      expect(await phone.store.getSetting(SyncKeys.account), 'someone else');
+    }
+  });
+
+  test('no room on the phone for all of them: it stays on, and what had come back is freed at once', () async {
+    final ids = [await oneImage()];
+    for (var i = 1; i < 4; i++) {
+      ids.add(await addImage(a));
+      await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(ids.last)));
+    }
+    await a.sync.syncNow();
+    var downloads = 0;
+    cloud.beforeDownload = (_) async {
+      if (++downloads == 3) throw const FileSystemException('No space left on device');
+    };
+    await expectLater(
+        a.sync.setMediaOn(false), throwsA(isA<SyncProblem>().having((e) => e.message, 'message', contains('空間'))));
+    await a.sync.whenIdle();
+    expect(await a.sync.mediaOn, isTrue);
+    expect(a.files, isEmpty);
+    expect(cloud.files.values.where((f) => f.name.endsWith('.jpg')), hasLength(4));
+  });
+
+  // Drive answers "not found" for another account's files.
+  test('signed in with another account, files are out of reach, not gone: nothing is given up', () async {
+    final id = await oneImage();
+    await a.store.setSetting(SyncKeys.account, 'the account it was uploaded with');
+    final files = Map.of(cloud.files);
+    cloud.files.clear();
+    expect(await a.sync.resolveImage(id), isNull);
+    expect(a.sync.notHad, {id: Fetched.otherAccount});
+    expect(await a.sync.withFile(id, MediaKind.image, a.dir, (_) async {}), Fetched.otherAccount);
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<SyncProblem>()));
+    expect(await a.sync.mediaOn, isTrue);
+    expect((await a.store.mediaRow(id))!.cloudFileId, isNotNull);
+
+    cloud.files.addAll(files);
+    await a.store.setSetting(SyncKeys.account, 'u1');
+    expect(await a.sync.setMediaOn(false), 0);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+  });
+
+  test('broken off part-way, it goes on from there: a pass in between doesn\'t free what is back', () async {
+    final ids = [await oneImage()];
+    for (var i = 1; i < 4; i++) {
+      ids.add(await addImage(a));
+      await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(ids.last)));
+    }
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    var downloads = 0;
+    cloud.beforeDownload = (_) async {
+      if (++downloads == 3) throw const CloudError('network', '連不上');
+    };
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
+    expect(await a.sync.mediaOn, isTrue);
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+    await a.sync.setMediaOn(false);
+    expect(downloads, 5, reason: 'the two that were back are not downloaded again');
+    expect(a.files, hasLength(4));
+  });
+
+  test('broken off, new images still go up; they and those that are back stay on the phone for now', () async {
+    final first = await oneImage(), second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    var downloads = 0;
+    cloud.beforeDownload = (_) async {
+      if (++downloads == 2) throw const CloudError('network', '連不上');
+    };
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
+    final fresh = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(2), title: '新的', body: bodyWithImage(fresh)));
+    await a.sync.syncNow();
+    expect(cloud.files.values.where((f) => f.name == '$fresh.jpg'), hasLength(1));
+    expect(cloud.files.values.where((f) => f.name == '$first.jpg' || f.name == '$second.jpg'), hasLength(2));
+    expect(a.files, hasLength(2));
+  });
+
+  test('broken off before anything was back: new images are freed as ever', () async {
+    await oneImage();
+    cloud.beforeDownload = (_) async => throw const CloudError('network', '連不上');
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
+    final fresh = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '新的', body: bodyWithImage(fresh)));
+    await a.sync.syncNow();
+    expect(cloud.files.values.where((f) => f.name == '$fresh.jpg'), hasLength(1));
+    expect(a.files, isEmpty);
+  });
+
+  test('bringing them back took longer than a day before it broke off: what is back stays', () async {
+    for (var i = 0; i < 3; i++) {
+      final id = await addImage(a);
+      await a.store.save(DiaryInput(day: day.addDays(i), title: '圖 $i', body: bodyWithImage(id)));
+    }
+    await a.sync.setMediaOn(true);
+    expect(a.files, isEmpty);
+    var downloads = 0;
+    cloud.beforeDownload = (_) async {
+      if (++downloads == 3) throw const CloudError('network', '連不上');
+      if (downloads == 2) {
+        // The first one came back 25 hours ago.
+        final then = int.parse((await a.store.getSetting(SyncKeys.mediaSwitchingOff))!) - 25 * 3600 * 1000;
+        await a.store.setSetting(SyncKeys.mediaSwitchingOff, '$then');
+      }
+    };
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
+    await a.sync.syncNow();
+    expect(a.files, hasLength(2));
+  });
+
+  test('broken off and left like that, the files are freed again after a day', () async {
+    final id = await oneImage();
+    final second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '圖二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    var downloads = 0;
+    cloud.beforeDownload = (_) async {
+      if (++downloads == 2) throw const CloudError('network', '連不上');
+    };
+    await expectLater(a.sync.setMediaOn(false), throwsA(isA<CloudError>()));
+    expect(a.files, hasLength(1));
+    final yesterday = DateTime.now().subtract(const Duration(hours: 25)).millisecondsSinceEpoch;
+    await a.store.setSetting(SyncKeys.mediaSwitchingOff, '$yesterday');
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), hasLength(1));
+  });
+
+  // ── The folder in the user's Drive ──
+
+  for (final when in ['before its image is read', 'when the cloud just has its image']) {
+    test('a diary deleted while uploading, $when, leaves nothing and fails nothing', () async {
+      await a.sync.setMediaOn(true);
+      final id = await addImage(a);
+      final d = await a.store.save(DiaryInput(day: day, title: '有圖', body: bodyWithImage(id)));
+      final other = await addImage(a);
+      await a.store.save(DiaryInput(day: day.addDays(1), title: '另一篇', body: bodyWithImage(other)));
+      await a.later(const Duration(minutes: 5));
+      Future<void> delete(String name) async {
+        if (name == '$id.jpg') await a.store.delete(d.id);
+      }
+
+      when.startsWith('before') ? cloud.beforeUpload = delete : cloud.beforeUploadAnswer = delete;
+      await a.sync.syncNow();
+      expect(a.sync.state, SyncState.ok);
+      expect(a.files, isEmpty);
+      expect([for (final f in cloud.files.values) f.name], ['$other.jpg']);
+      expect(await a.store.mediaRow(id), isNull);
+    });
+  }
+
+  test('one file the cloud gives no answer about stays on the phone and keeps nothing from being uploaded', () async {
+    final id = await oneImage();
+    await a.sync.setMediaOn(false);
+    cloud.refuses[inCloud('$id.jpg')] = 'unauthorized';
+    final fresh = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '新的', body: bodyWithImage(fresh)));
+    await a.sync.setMediaOn(true);
+    expect(a.sync.state, SyncState.ok);
+    expect(cloud.files.values.where((f) => f.name == '$fresh.jpg'), hasLength(1));
+    expect(a.files.map((f) => f.path), [a.store.imageFile(id).path]);
+  });
+
+  test('one file the cloud refuses to delete is tried again later and keeps nothing from being uploaded', () async {
+    final id = await oneImage();
+    final key = inCloud('$id.jpg');
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    final fresh = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '新的', body: bodyWithImage(fresh)));
+    cloud.refuses[key] = 'unauthorized';
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(cloud.files.values.where((f) => f.name == '$fresh.jpg'), hasLength(1));
+    expect(cloud.files, contains(key));
+
+    cloud.refuses.clear();
+    await a.sync.syncNow();
+    expect(cloud.files, isNot(contains(key)));
+    expect(await a.store.mediaRow(id), isNull);
+  });
+
+  test('moved or renamed by the user: what another phone uploaded is still found', () async {
+    final id = await oneImage();
+    final key = inCloud('$id.jpg');
+    final entry = cloud.files.remove(key)!;
+    cloud.files[key] = FakeEntry(entry.name, entry.bytes, {}, appData: false, folder: 'folder:我的日記照片');
+    await b.sync.setDiariesOn(true);
+    expect(await b.sync.resolveImage(id), isNotNull);
+  });
+
+  test('uploaded into a folder that went to the trash meanwhile: the phone keeps it and uploads to a new one', () async {
+    final id = await addImage(a);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.sync.setDiariesOn(true);
+    cloud.beforeUpload = (_) async => cloud.trashedFolders.add('folder:全心日記/圖片');
+    await a.sync.setMediaOn(true);
+    expect(a.sync.state, SyncState.error);
+    expect(a.sync.lastError, contains('垃圾桶'));
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+    cloud.beforeUpload = null;
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(inFolder('$id.jpg', ['全心日記', '圖片 (new)']), isTrue);
+    expect(a.files, isEmpty);
+  });
+
+  test('the id in the table is old but the folder has the file: it shows, and the new id is kept', () async {
+    final id = await oneImage();
+    final old = inCloud('$id.jpg');
+    cloud.files['moved'] = cloud.files.remove(old)!;
+    expect(await a.sync.resolveImage(id), isNotNull);
+    expect((await a.store.mediaRow(id))!.cloudFileId, 'moved');
+  });
+
+  test('why an image can\'t be had is told apart, and forgotten once it is there', () async {
+    final id = await oneImage();
+    cloud.offline = true;
+    expect(await a.sync.resolveImage(id), isNull);
+    expect(a.sync.notHad, {id: Fetched.unreachable});
+    cloud.offline = false;
+
+    for (final (error, why) in [
+      (const FileSystemException('writeFrom failed', 'a.jpg', OSError('No space left on device', 28)), Fetched.noRoom),
+      (const FileSystemException('Cannot open file', 'a.jpg', OSError('No such file or directory', 2)), Fetched.unreachable),
+      (const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入'), Fetched.noPermission),
+      (const DriveNotAuthorized(), Fetched.noPermission),
+      (const NotSignedIn(), Fetched.signedOut),
+    ]) {
+      cloud.beforeDownload = (_) async => throw error;
+      expect(await a.sync.resolveImage(id), isNull);
+      expect(a.sync.notHad, {id: why}, reason: '$error');
+    }
+    cloud.beforeDownload = null;
+
+    final entry = cloud.files.remove(inCloud('$id.jpg'))!;
+    expect(await a.sync.resolveImage(id), isNull);
+    expect(a.sync.notHad, {id: Fetched.gone});
+    cloud.files['back'] = entry;
+    expect(await a.sync.resolveImage(id), isNotNull);
+    expect(a.sync.notHad, isEmpty);
+
+    await a.later(const Duration(days: 8));
+    await a.sync.syncNow();
+    expect(a.files, isEmpty);
+    await a.sync.auth.signOut();
+    expect(await a.sync.resolveImage(id), isNull);
+    expect(a.sync.notHad, {id: Fetched.signedOut});
   });
 
   test('a different account than the one the cloud data belongs to stops the sync with a message', () async {

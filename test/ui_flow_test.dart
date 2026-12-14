@@ -14,6 +14,7 @@ import 'package:allmodiary/services/daily_check.dart';
 import 'package:allmodiary/services/diagnostics.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/font_manager.dart';
+import 'package:allmodiary/services/housekeeping.dart';
 import 'package:allmodiary/services/sync_engine.dart';
 import 'package:allmodiary/services/video_service.dart';
 import 'package:allmodiary/state/providers.dart';
@@ -27,6 +28,7 @@ import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -903,6 +905,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
       await settle(tester);
       expect(find.byType(VideoPlayerPage), findsOneWidget);
+      final sync = ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false)
+          .read(syncEngineProvider);
+      expect(sync.playing, {ref.id}, reason: 'the sync must not delete the file under the player');
       expect(player.opened.single.uri, Uri.file(store.videoFile(ref.id).path).toString());
       expect(player.playing.values.single, isTrue, reason: 'starts playing by itself');
       expect(orientations.last, contains('DeviceOrientation.landscapeLeft'));
@@ -919,21 +924,241 @@ void main() {
       expect(find.byType(VideoPlayerPage), findsNothing);
       expect(orientations.last, ['DeviceOrientation.portraitUp']);
       expect(player.disposed, 1);
+      expect(sync.playing, isEmpty);
       expect(find.text('編輯'), findsOneWidget, reason: 'back on the diary');
     });
 
-    appTest('a video that is only in the cloud with no way to fetch it says it needs the network', (tester) async {
+    appTest('a video that is only in the cloud says what it takes to play it', (tester) async {
       final (store, ref) = await pumpWithVideoDiary(tester);
       await tester.runAsync(() => store.videoFile(ref.id).delete());
       // The play mark lets touches through to the cover under it.
       await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
       await settle(tester);
-      expect(find.textContaining('需要網路才能播放這段影片'), findsOneWidget);
+      expect(find.textContaining('登入 Google 帳號後才能播放這段影片'), findsOneWidget);
       expect(player.opened, isEmpty);
       await tester.tap(find.byTooltip('返回'));
       await settle(tester);
     });
   });
+
+  group('an image in a diary', () {
+    const id = 'i1';
+
+    /// How often the image's file was looked up.
+    var asked = 0;
+
+    /// The app on a saved diary with one image. [lookUp] stands in for looking its file up, and [why] for
+    /// the reason when there is none.
+    Future<void> pumpWithImage(WidgetTester tester, Future<File?> Function(int time) lookUp, {Fetched? why}) async {
+      asked = 0;
+      final body = jsonEncode([
+        {'insert': '有圖\n'},
+        {'insert': {DiaryBody.imageType: const ImageRef(id, 1080, 608).encode()}},
+        {'insert': '\n'},
+      ]);
+      await pumpApp(tester, diaries: [
+        DiaryInput(day: const Day(2026, 11, 10), title: '有圖', body: body)
+      ], overrides: [
+        syncEngineProvider.overrideWith((ref) => _ImagesFrom((_) => lookUp(++asked),
+            store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())
+          ..notHad.addAll({id: ?why})),
+      ]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有日記$')));
+      await settle(tester);
+    }
+
+    Finder drawn() => find.byWidgetPredicate((w) => w is RawImage && w.image != null);
+
+    // The sync deletes an uploaded image from the phone, and Android may clear the cache, at any moment.
+    appTest('whose file was gone before it was drawn is looked up again by itself, under the same name too',
+        (tester) async {
+      final file = File('${images.path}/shown.png');
+      await pumpWithImage(tester, (time) async {
+        if (time > 1) await file.writeAsBytes(FakeVideoPlatform.frameBytes);
+        return file;
+      });
+      expect(asked, 2);
+      expect(drawn(), findsOneWidget);
+      expect(find.textContaining('無法顯示'), findsNothing);
+    });
+
+    appTest('that can\'t be drawn says so after one more look, and a tap tries again', (tester) async {
+      final file = File('${images.path}/broken.png');
+      await pumpWithImage(tester, (_) async => file..writeAsStringSync('not an image'));
+      expect(asked, 2);
+      expect(find.textContaining('無法顯示這張圖片'), findsOneWidget);
+      file.writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      // Not through the lookup above, which would break the file again.
+      final engine = ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false)
+          .read(syncEngineProvider) as _ImagesFrom;
+      engine.find = (_) async => file;
+      await tester.tap(find.textContaining('無法顯示這張圖片'));
+      await settle(tester);
+      expect(drawn(), findsOneWidget);
+    });
+
+    // The sync may have deleted the file since: it is still in memory, and needs no network.
+    appTest('opens full screen as it is shown, even when its file is gone by now', (tester) async {
+      final file = File('${images.path}/shown.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      await pumpWithImage(tester, (time) async => time == 1 ? file : null);
+      file.deleteSync();
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      expect(find.descendant(of: find.byType(InteractiveViewer), matching: drawn()), findsOneWidget);
+      expect(asked, 1);
+      // A tap there is for zooming: it opens nothing more.
+      await tester.tap(find.descendant(of: find.byType(InteractiveViewer), matching: drawn()));
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      await tester.tap(find.byTooltip('關閉'));
+      await settle(tester);
+      expect(find.text('編輯'), findsOneWidget);
+    });
+
+    for (final (why, says) in const [
+      (null, '需要網路才能顯示'),
+      (Fetched.unreachable, '需要網路才能顯示'),
+      (Fetched.gone, '在雲端硬碟裡找不到這張圖片'),
+      (Fetched.signedOut, '登入 Google 帳號後才能顯示'),
+      (Fetched.otherAccount, '在另一個 Google 帳號的雲端硬碟裡'),
+      (Fetched.noPermission, '需要雲端硬碟的權限'),
+      (Fetched.noRoom, '手機的空間不足'),
+    ]) {
+      appTest('that can\'t be had (${why?.name}) says what would help', (tester) async {
+        await pumpWithImage(tester, (_) async => null, why: why);
+        expect(find.textContaining(says), findsOneWidget);
+      });
+    }
+
+    appTest('opened full screen when neither memory nor the cloud has it: says what would help', (tester) async {
+      final file = File('${images.path}/shown.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      await pumpWithImage(tester, (time) async => time == 1 ? file : null);
+      final page = tester.widget<RawImage>(drawn());
+      expect(page.image, isNotNull);
+      file.deleteSync();
+      imageCache
+        ..clear()
+        ..clearLiveImages();
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.descendant(of: find.byType(InteractiveViewer), matching: find.textContaining('需要網路才能顯示')),
+          findsOneWidget);
+    });
+
+    appTest('taken out while editing: the one after it goes on showing its own picture', (tester) async {
+      final files = {
+        for (final name in ['i1', 'i2'])
+          name: File('${images.path}/$name.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes),
+      };
+      Map<String, Object> image(String name) =>
+          {'insert': {DiaryBody.imageType: ImageRef(name, 1080, 608).encode()}};
+      await pumpApp(tester, diaries: [
+        DiaryInput(
+            day: const Day(2026, 11, 10),
+            title: '兩張圖',
+            body: jsonEncode([image('i1'), image('i2'), {'insert': '\n'}]))
+      ], overrides: [
+        syncEngineProvider.overrideWith((ref) => _ImagesFrom((name) async => files[name],
+            store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())),
+      ]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有日記$')));
+      await settle(tester);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      List<String> shown() => [
+            for (final w in tester.widgetList<Image>(find.descendant(of: find.byType(QuillEditor), matching: find.byType(Image))))
+              (w.image as FileImage).file.uri.pathSegments.last,
+          ];
+      expect(shown(), ['i1.png', 'i2.png']);
+      tester.widget<QuillEditor>(find.byType(QuillEditor)).controller
+          .replaceText(0, 1, '', const TextSelection.collapsed(offset: 0));
+      await settle(tester);
+      expect(shown(), ['i2.png']);
+    });
+  });
+
+  appTest('turning off the cloud switch for images says what the cloud didn\'t have any more', (tester) async {
+    await pumpApp(tester, signedIn: true, settings: {
+      SyncKeys.media: '1'
+    }, overrides: [
+      syncEngineProvider.overrideWith((ref) => _TwoMissing(
+          store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())),
+    ]);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
+    await settle(tester);
+    expect(find.textContaining('只有 2 個在雲端硬碟裡找不到'), findsOneWidget);
+  });
+
+  for (final on in [true, false]) {
+    appTest('signing out ${on ? 'says what becomes of the images in the cloud' : 'with nothing in the cloud just asks'}',
+        (tester) async {
+      await pumpApp(tester, signedIn: true, settings: {if (on) SyncKeys.media: '1'});
+      await tester.tap(find.byType(CircleAvatar));
+      await settle(tester);
+      await tester.tap(find.text('登出'));
+      await settle(tester);
+      expect(find.textContaining('要登出嗎？手機上的日記會保留。'), findsOneWidget);
+      expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
+      await tester.tap(find.text('取消'));
+      await settle(tester);
+    });
+  }
+
+  appTest('turning it off says so, not what an earlier sync had failed of', (tester) async {
+    await pumpApp(tester, signedIn: true, settings: {
+      SyncKeys.media: '1'
+    }, overrides: [
+      syncEngineProvider.overrideWith((ref) => _TwoMissing(
+          store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())
+        ..missing = 0
+        ..state = SyncState.error
+        ..lastError = '無法連上 Google 雲端硬碟，請確認網路後再試'),
+    ]);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
+    await settle(tester);
+    expect(find.text('已關閉，圖片與影片都在手機上了'), findsOneWidget);
+    expect(find.textContaining('無法連上'), findsNothing);
+  });
+
+  for (final (page, name, settings, shows) in [
+    ('the main screen', '小明', const <String, String>{}, '小明的日記'),
+    ('the first-launch page', null, const <String, String>{}, '設定名字'),
+    ('the forced-update page', '小明', const {CheckKeys.forceMin: '9.0.0'}, '請更新全心日記'),
+  ]) {
+    appTest('returning to the app on $page checks for temporary files that are over', (tester) async {
+      late _CountingHousekeeping housekeeping;
+      await pumpApp(tester, name: name, settings: settings, overrides: [
+        appVersionProvider.overrideWithValue('2.0.0'),
+        housekeepingProvider.overrideWith((ref) => housekeeping = _CountingHousekeeping(
+            store: ref.watch(storeProvider),
+            fonts: ref.watch(fontManagerProvider),
+            diagnostics: ref.watch(diagnosticsProvider))),
+      ]);
+      expect(find.text(shows), findsOneWidget);
+      // Leaving the app and coming back, in the order a phone sends it.
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await settle(tester);
+      expect(housekeeping.returns, 1);
+    });
+  }
 
   appTest('something a newer app put in a diary shows as a notice and survives editing', (tester) async {
     final body = jsonEncode([
@@ -980,6 +1205,35 @@ Future<void> settle(WidgetTester tester) async {
     EnginePhase.sendSemanticsUpdate,
     const Duration(seconds: 5),
   );
+}
+
+/// A sync engine whose images are looked up by [find].
+class _ImagesFrom extends SyncEngine {
+  _ImagesFrom(this.find, {required super.store, required super.auth, required super.cloud});
+
+  Future<File?> Function(String id) find;
+
+  @override
+  Future<File?> resolveImage(String id) => find(id);
+}
+
+/// A sync engine that finds two files missing in the cloud when the switch is turned off.
+class _TwoMissing extends SyncEngine {
+  _TwoMissing({required super.store, required super.auth, required super.cloud});
+
+  var missing = 2;
+
+  @override
+  Future<int> setMediaOn(bool on) async => missing;
+}
+
+class _CountingHousekeeping extends Housekeeping {
+  _CountingHousekeeping({required super.store, required super.fonts, required super.diagnostics});
+
+  var returns = 0;
+
+  @override
+  Future<void> onReturn() async => returns++;
 }
 
 /// The phone's folders in tests: only the cache folder, at [cache].

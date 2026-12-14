@@ -33,6 +33,7 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 - 日記存在手機的資料庫（drift／SQLite）。
 - 雲端備份放在使用者自己的 Google 雲端硬碟：日記放在 App 專用、使用者看不到的區域（`drive.appdata`），圖片與影片放在看得到的「全心日記」資料夾，手機遺失時照片還看得到。雲端的權限只在使用者打開對應的開關時才要求。
 - 刪除會留下標記，另一支手機不會把刪掉的日記同步回來；任何手機上的資料，都要等它依賴的雲端步驟確定成功才刪。
+- 打開「圖片與影片存到雲端」是為了省手機空間，所以圖片與影片上傳並核對無誤後，手機上就不再長期保存。剛加的或剛看過的先留在暫存區，7 天沒看就刪，讓剛寫好的日記不必馬上重新下載；已經超過 7 天沒看的（例如剛打開開關時的舊圖片），核對無誤就直接刪。刪掉之後要看時再從雲端下載，沒有網路時看不到。「核對無誤」是指雲端當下回報的 MD5 跟手機上的檔案相同：雲端沒有回報，或檔案已經被使用者從自己的雲端硬碟刪掉，手機上的那一份就留著（後者會重新上傳）。
 - 圖片一次上傳幾張、影片一次一支並分成大塊傳，時間不會大多花在等雲端回覆。匯入完成後，圖片與影片的上傳在背景進行，不讓匯入等它。設定裡可以打開「只在 Wi‑Fi 上傳圖片與影片」（預設關）：用行動網路時先留在手機上，接上 Wi‑Fi 再上傳；日記的文字與下載不受影響。
 
 ### 匯出檔整份加密
@@ -45,9 +46,17 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 
 一次可以選好幾個檔案，會一個接一個匯入。其中一個不能匯入（損壞、另一個帳號匯出的、不是匯出檔）時只略過那一個，其他照樣匯入，最後列出哪些沒匯入與原因。同一天手機上已有另一篇日記時，每個檔案各問一次。
 
-### 選進來的檔案不留副本
+### 暫存檔都有刪除的時機
 
-Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本；App 啟動時也會清掉之前留下的，包含匯入或匯出到一半被關掉留下的暫存檔。只刪暫存區裡的東西，使用者自己的檔案不動。
+App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 天。Android 只在空間不足或 App 很久沒開時才清暫存區，不能靠它。
+
+- **選進來的檔案**：Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本。使用者自己的檔案不動。
+- **已經在雲端的圖片與影片**（剛上傳的，或下載來看的）：7 天沒看就刪，但每一個都先問過雲端還有沒有。雲端已經沒有的話，手機上這一份就是最後一份，會改回手機的正本並重新上傳。問不到雲端時（沒有網路、沒有登入、登入的是別的帳號）先留著，問得到時再刪。日記刪掉，或圖片從日記拿掉，也會刪。
+- **匯出與匯入的工作檔**：做完就刪。匯出時，只在雲端的圖片與影片一次下載一個，裝進匯出檔就刪。
+- **做到一半 App 被關掉留下的檔案**：下次打開 App 時刪，下載與轉檔的半成品要超過 1 小時沒有動。
+- **使用記錄與當機內容**：7 天。
+
+什麼時候檢查，集中在 `lib/services/housekeeping.dart`（日記還在用的圖片與影片除外：要問雲端，所以跟著同步做）。打開 App 時全部檢查；從背景回到 App 時，只刪單憑時間就能確定用不到的，因為使用者可能正在寫日記，或剛從選檔畫面回來。App 沒有打開時不會檢查，到期的在下次打開時刪。
 
 ### 登入撐過關掉再打開
 
@@ -180,6 +189,7 @@ The app uses the backend for four things only: a once-a-day check (forced-update
 - Diaries live in a database on the phone (drift / SQLite).
 - Cloud backup goes to the user's own Google Drive: diaries in the app's hidden area (`drive.appdata`), images and videos in a visible "全心日記" folder so photos survive a lost phone. Drive permissions are requested only when the user turns the matching switch on.
 - Deleting leaves a marker so another phone can't sync a deleted diary back; nothing on a phone is deleted until the cloud step it depends on has verifiably succeeded.
+- The switch that stores images and videos in the cloud exists to save the phone's space, so once one is uploaded and checked, the phone no longer keeps it for good. What was just added or looked at stays in the cache folder until nobody has looked at it for 7 days, so that a diary just written needn't be downloaded again; what nobody has looked at for longer than that (old images when the switch is turned on) is deleted as soon as it is checked. Looking at one later downloads it again; offline it can't be shown. "Checked" means that the MD5 Drive reports at that moment is that of the phone's file: when Drive reports none, or the user has deleted the file from their own Drive, the phone's copy stays (and in the second case uploads again).
 - Images upload a few at a time, and a video goes alone in large pieces, so the time isn't mostly spent waiting for Drive's answers. After an import, images and videos upload in the background; the import doesn't wait for them. A setting, off by default, keeps image and video uploads for Wi‑Fi: on mobile data they stay on the phone and go up once it is on Wi‑Fi; diary text and downloads are not affected.
 
 ### The Export File Is Encrypted as a Whole
@@ -192,9 +202,17 @@ Import also takes a "transfer package": a zip with the same contents, not encryp
 
 Several files can be picked at once and are imported one after another. A file that can't be imported (damaged, exported by another account, not an export) is left out on its own while the others still come in, and the end lists what was left out and why. When the phone already has another diary on the same day, each file is asked about separately.
 
-### Picked Files Leave No Copy
+### Every Temporary File Has an End
 
-Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. For a file being imported and for the original of a picture added to a diary, that copy is removed as soon as it has been read; at start-up the app also clears what earlier runs left, including the scratch files of an import or export that was cut short. Only things in the cache folder are removed; the user's own files are untouched.
+The app itself deletes every kind of temporary file it leaves on the phone, after 7 days at the latest. Android only clears the cache folder when storage runs low or the app hasn't been opened for a long time, which is nothing to rely on.
+
+- **Picked files**: Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. For a file being imported and for the original of a picture added to a diary, that copy is removed as soon as it has been read. The user's own files are untouched.
+- **Images and videos that are in the cloud** (just uploaded, or downloaded to be looked at): gone after 7 days without being looked at, but Drive is asked first whether it still has each one. When it doesn't, the phone holds the last copy: it becomes the phone's own again and uploads. While Drive can't be asked (offline, signed out, another account) the file stays until it can. They also go when the diary is deleted or the image is taken out of it.
+- **Working files of an export or import**: gone when it is over. An export downloads what is only in the cloud one file at a time, and deletes each once it is packed.
+- **What is left when the app is closed half-way**: deleted the next time the app is opened; a half-finished download or video only after an hour without a change.
+- **The usage log and crash texts**: 7 days.
+
+When each is checked is in one place, `lib/services/housekeeping.dart` (except images and videos a diary still uses: Drive has to be asked, so they are part of a sync). Opening the app checks everything; returning to it from the background only deletes what is certain to be over by its age alone, because a diary may be open for editing, or the return may be the one from a picker. Nothing is checked while the app isn't open; what is due by then goes the next time it is.
 
 ### Sign-In Survives Closing the App
 

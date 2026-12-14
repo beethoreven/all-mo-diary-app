@@ -1,0 +1,140 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:allmodiary/services/auth_service.dart';
+import 'package:allmodiary/services/drive_store.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+
+import 'fake_cloud.dart';
+
+class _SignedIn implements AuthStorage {
+  @override
+  Future<String?> read(String key) async =>
+      key == 'auth_user' ? jsonEncode({'sub': 'u1', 'email': 'u1@example.com', 'name': null, 'photo': null}) : null;
+
+  @override
+  Future<void> write(String key, String? value) async {}
+}
+
+/// Every connection goes to a server of this test instead of Google.
+class _ToLocal extends HttpOverrides {
+  _ToLocal(this.port);
+
+  final int port;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(context)
+    ..connectionFactory = (uri, _, _) => Socket.startConnect(InternetAddress.loopbackIPv4, port);
+}
+
+void main() {
+  late HttpServer server;
+  late GoogleDriveStore drive;
+
+  /// The requests that arrived.
+  final asked = <HttpRequest>[];
+
+  /// What Drive has, by id, as it would answer with every field.
+  const files = {
+    'old': {'id': 'old', 'name': 'a.jpg', 'size': '3', 'md5Checksum': 'abc', 'trashed': true},
+    'kept': {'id': 'kept', 'name': 'a.jpg', 'size': '3', 'md5Checksum': 'abc', 'trashed': false},
+    'trashed': {'id': 'trashed', 'name': 'b.jpg', 'size': '3', 'md5Checksum': 'def', 'trashed': true},
+  };
+
+  setUp(() async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final auth = AuthService(_SignedIn());
+    await auth.init();
+    drive = GoogleDriveStore(auth, interactive: false);
+    asked.clear();
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      asked.add(request);
+      final response = request.response..headers.contentType = ContentType.json;
+      if (request.uri.path == '/drive/v3/files') {
+        // Every file of that name, whatever the question says about the trash.
+        final name = RegExp(r"name = '([^']*)'").firstMatch(request.uri.queryParameters['q']!)!.group(1);
+        response.write(jsonEncode({
+          'files': [for (final f in files.values) if (f['name'] == name) f]
+        }));
+        return response.close();
+      }
+      if (request.uri.queryParameters['alt'] == 'media') {
+        response
+          ..headers.contentType = ContentType.binary
+          ..add([1, 2, 3]);
+        return response.close();
+      }
+      final id = request.uri.pathSegments.last;
+      final file = files[id];
+      if (file == null) {
+        final status = id == 'broken' ? 500 : 404;
+        response
+          ..statusCode = status
+          ..write(jsonEncode({
+            'error': {
+              'code': status,
+              'message': 'x',
+              'errors': [
+                {'reason': 'x'}
+              ]
+            }
+          }));
+      } else {
+        // Like Drive: only the fields that were asked for.
+        final wanted = request.uri.queryParameters['fields']!.split(',');
+        response.write(jsonEncode({
+          for (final e in file.entries)
+            if (wanted.contains(e.key)) e.key: e.value
+        }));
+      }
+      await response.close();
+    });
+  });
+
+  tearDown(() => server.close(force: true));
+
+  Future<T> local<T>(Future<T> Function() body) => HttpOverrides.runWithHttpOverrides(body, _ToLocal(server.port));
+
+  // What decides whether the phone's only copy of an image may be deleted (SyncEngine._cloudCopy).
+  test('a file\'s metadata says whether it is in the trash, and its MD5', () async {
+    final kept = (await local(() => drive.metadata('kept')))!;
+    expect((kept.trashed, kept.md5), (false, 'abc'));
+    final trashed = (await local(() => drive.metadata('trashed')))!;
+    expect((trashed.trashed, trashed.md5), (true, 'def'));
+    expect(asked.map((r) => r.method).toSet(), {'GET'});
+  });
+
+  test('a file Drive doesn\'t have is null; an error is an error, not "doesn\'t have"', () async {
+    expect(await local(() => drive.metadata('never-there')), isNull);
+    await expectLater(local(() => drive.metadata('broken')), throwsA(isA<CloudError>()));
+  });
+
+  test('a file is looked for by its name alone, wherever it is, but not in the trash', () async {
+    final found = await local(() => drive.findByName('a.jpg'));
+    expect(found!.id, 'kept');
+    expect(asked.single.uri.queryParameters['q'], "name = 'a.jpg' and trashed = false");
+    expect(await local(() => drive.findByName('b.jpg')), isNull, reason: 'only one in the trash');
+    expect(await local(() => drive.findByName('never-there.jpg')), isNull);
+  });
+
+  test('no room on the phone for a download is the phone\'s error, not the network\'s', () async {
+    final dir = Directory.systemTemp.createTempSync('amd_drive_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final whole = File('${dir.path}/a.jpg');
+    await local(() => drive.downloadToFile('kept', whole));
+    expect(await whole.readAsBytes(), [1, 2, 3]);
+    // A folder that isn't there: the file can't be written, as on a full phone.
+    await expectLater(local(() => drive.downloadToFile('kept', File('${dir.path}/none/a.jpg'))),
+        throwsA(isA<FileSystemException>()));
+  });
+
+  test('an unreachable Drive is an error too', () async {
+    final port = server.port;
+    await server.close(force: true);
+    await expectLater(
+        HttpOverrides.runWithHttpOverrides(() => drive.metadata('kept'), _ToLocal(port)),
+        throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
+  });
+}

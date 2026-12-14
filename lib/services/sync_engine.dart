@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/constants.dart';
+import '../core/files.dart';
 import '../core/log.dart';
 import '../core/time.dart';
 import '../data/database.dart';
@@ -24,6 +25,10 @@ abstract final class SyncKeys {
 
   /// 「只在 Wi‑Fi 上傳圖片與影片」: '1' when on. Off unless the user turns it on.
   static const mediaWifiOnly = 'sync_media_wifi_only';
+
+  /// When turning 「圖片與影片存到雲端」 off last brought a file back, until it got to the end (ms); see
+  /// Timing.switchOffGoesOn.
+  static const mediaSwitchingOff = 'sync_media_switching_off';
 
   /// The Google account (sub) the cloud data belongs to.
   static const account = 'sync_account';
@@ -51,6 +56,29 @@ class SyncProblem implements Exception {
   String toString() => message;
 }
 
+/// What came of getting an image or video from the cloud.
+enum Fetched {
+  ok,
+
+  /// The cloud doesn't have it: not uploaded yet by the phone it is on, or deleted in the user's Drive.
+  gone,
+
+  /// Nobody is signed in.
+  signedOut,
+
+  /// It belongs to the Drive of another Google account than the one signed in.
+  otherAccount,
+
+  /// Drive refuses until the user allows it again.
+  noPermission,
+
+  /// The phone is full.
+  noRoom,
+
+  /// It can't be had now: offline, too slow.
+  unreachable,
+}
+
 /// Cloud backup. Two switches:
 ///
 /// - **日記與雲端同步**: every diary is one file in the app's hidden Drive area (`drive.appdata`),
@@ -58,12 +86,16 @@ class SyncProblem implements Exception {
 ///   listing alone tells what changed. The user name is `amd_profile.json`. Text and formatting stay
 ///   on the phone too (the phone keeps a full copy).
 /// - **圖片與影片存到雲端**: images go to the visible folder 「全心日記/圖片」 as `<id>.jpg`, videos to
-///   「全心日記/影片」 as `<id>.mp4`; once the cloud copy's MD5 matches, the phone's copy is deleted and
-///   later downloads to the cache on demand. A video's cover is an image like any other, so a diary
+///   「全心日記/影片」 as `<id>.mp4`; once the cloud copy's MD5 matches, the phone's own file is given up:
+///   it stays in the cache until nobody has looked at it for Timing.cacheKeep, like one downloaded to be
+///   looked at (_endCached). One that nobody has looked at for that long already, as most of a library
+///   when the switch is turned on, goes at once. A video's cover is an image like any other, so a diary
 ///   shows without downloading its videos; a video downloads when it is played.
 ///
 /// Rules: deleting leaves a tombstone so another phone can't bring a diary
 /// back; nothing on the phone is deleted unless the cloud step it depends on verifiably succeeded.
+/// ★ For images and videos that means asking the cloud, every time: the folder is the user's own, and
+/// what the table remembers of it may have been deleted there since (_cloudCopy).
 /// Two phones editing the same diary at once isn't handled yet: the newer change wins.
 class SyncEngine extends ChangeNotifier {
   SyncEngine({
@@ -71,6 +103,9 @@ class SyncEngine extends ChangeNotifier {
     required this.auth,
     required CloudStore Function({required bool interactive}) cloud,
     Future<bool> Function()? onWifi,
+    this._imageLimit = ImageSpec.loadTimeout,
+    this._videoLimit = VideoSpec.loadTimeout,
+    this._retryPause = const Duration(seconds: 2),
   })  : _cloud = cloud, // ignore: prefer_initializing_formals
         _onWifi = onWifi ?? _always;
 
@@ -79,6 +114,12 @@ class SyncEngine extends ChangeNotifier {
   /// Whether the phone is on Wi‑Fi now (network.dart). Only asked when
   /// 「只在 Wi‑Fi 上傳圖片與影片」 is on and there is something to upload.
   final Future<bool> Function() _onWifi;
+
+  /// How long a download may take before it counts as "can't be had now". Tests make them shorter.
+  final Duration _imageLimit, _videoLimit;
+
+  /// The wait before a download is tried again, longer each time.
+  final Duration _retryPause;
 
   /// Images and videos the last pass left on the phone because 「只在 Wi‑Fi 上傳圖片與影片」 is on
   /// and the phone wasn't on Wi‑Fi. They go up with a pass made on Wi‑Fi.
@@ -94,8 +135,6 @@ class SyncEngine extends ChangeNotifier {
   static const videoFolder = ['全心日記', '影片'];
 
   static List<String> folderOf(MediaKind kind) => kind == MediaKind.video ? videoFolder : imageFolder;
-
-  static String _word(MediaKind kind) => kind == MediaKind.video ? '影片' : '圖片';
 
   SyncState state = SyncState.idle;
   String? lastError;
@@ -176,31 +215,55 @@ class SyncEngine extends ChangeNotifier {
     await syncNow(interactive: true);
   }
 
-  /// Turns 「圖片與影片存到雲端」 on or off. Turning off first downloads every cloud-only image and
-  /// video back to the phone; it only switches off once all of them are back (otherwise they'd be
-  /// unreachable).
-  Future<void> setMediaOn(bool on) async {
+  /// Turns 「圖片與影片存到雲端」 on or off. Turning off first downloads every image and video that is only
+  /// in the cloud back to the phone, and only switches off once all of them are back (otherwise they'd
+  /// be unreachable). Returns how many the cloud doesn't have any more, which nothing can bring back.
+  Future<int> setMediaOn(bool on) async {
     if (on) {
       await _switching(() async {
         await _bindAccount();
         await store.setSetting(SyncKeys.media, '1');
+        await store.setSetting(SyncKeys.mediaSwitchingOff, null);
         AppLog.info('sync.media_on');
       });
       _again = false;
       await syncNow(interactive: true);
-      return;
+      return 0;
     }
+    var missing = 0;
     try {
       await _switching(() async {
+        // What the diaries use, not what the table lists: an image uploaded by another phone, or by
+        // this one before the app was installed again, has no row.
+        final elsewhere = [
+          for (final MapEntry(key: id, value: kind) in (await store.mediaInUse()).entries)
+            if (!await store.mediaFile(id, kind).exists()) (id, kind),
+        ];
+        if (elsewhere.isNotEmpty && !await _rightAccount()) throw const SyncProblem(_inOtherAccount);
         final cloud = _cloud(interactive: true);
-        for (final row in await store.mediaRows()) {
-          if (row.hasLocal) continue;
-          await _bringBack(cloud, row);
-          await store.setMediaLocal(row.id, true);
+        await store.recordLocalFiles();
+        for (final (id, kind) in elsewhere) {
+          if (await _bringBack(cloud, id, kind)) {
+            // Every time, not once at the start: bringing back many videos can take longer than a day.
+            await store.setSetting(SyncKeys.mediaSwitchingOff, '${DateTime.now().millisecondsSinceEpoch}');
+          } else {
+            missing++;
+            await store.markLost(id, kind);
+          }
         }
         await store.setSetting(SyncKeys.media, null);
-        AppLog.info('sync.media_off');
+        await store.setSetting(SyncKeys.mediaSwitchingOff, null);
+        AppLog.info('sync.media_off', {'missing': missing});
       });
+    } catch (e, st) {
+      if (e is CloudError || e is SyncProblem || e is NotSignedIn || e is DriveNotAuthorized) rethrow;
+      // The phone's side failed (a file or the database couldn't be written): most likely no room for all
+      // of them. What is back is freed again at once, or the phone would stay full for a day
+      // (_switchingOff).
+      AppLog.error('sync.media_off_failed', e, st);
+      await store.setSetting(SyncKeys.mediaSwitchingOff, null);
+      _again = true;
+      throw const SyncProblem('沒有關閉：手機可能放不下全部的圖片與影片。請先騰出空間再試一次');
     } finally {
       // A pass asked for while switching (e.g. a diary saved meanwhile) runs now.
       if (_again) {
@@ -208,31 +271,35 @@ class SyncEngine extends ChangeNotifier {
         unawaited(syncNow());
       }
     }
+    return missing;
   }
 
-  /// Puts a cloud-only image or video back on the phone. Written to a temporary file and renamed
-  /// only when complete: a half-downloaded file at the real path would be shown (and exported)
-  /// instead of the cloud copy.
-  Future<void> _bringBack(CloudStore cloud, MediaRow row) async {
-    final kind = MediaKind.of(row.kind);
-    final target = store.mediaFile(row.id, kind);
-    await target.parent.create(recursive: true);
-    // A name of its own per attempt: a download given up on (the transfer's time limit) may still be
-    // writing, and must not write into the next attempt's file.
-    final tmp = File('${target.path}.${Store.newId()}.part');
+  /// Whether turning 「圖片與影片存到雲端」 off broke off a short while ago: until then nothing is freed on
+  /// the phone, or the next try would start from nothing.
+  Future<bool> _switchingOff() async {
+    final at = int.tryParse(await store.getSetting(SyncKeys.mediaSwitchingOff) ?? '');
+    if (at == null) return false;
+    final since = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(at));
+    return since.abs() < Timing.switchOffGoesOn;
+  }
+
+  /// Puts an image or video that is only in the cloud back on the phone. false when the cloud doesn't
+  /// have it any more.
+  Future<bool> _bringBack(CloudStore cloud, String id, MediaKind kind) async {
+    // Copied only while it is being played (moving about in a video reads its file again); the cached one
+    // then goes with the next clean-up.
+    if (await store.takeFromCache(id, kind, move: !playing.contains(id))) return true;
+    final file = store.mediaFile(id, kind);
+    if (!await _get(cloud, id, kind, file)) return false;
     try {
-      final cached = store.cachedMediaFile(row.id, kind);
-      if (await cached.exists()) {
-        await cached.copy(tmp.path);
-      } else {
-        final fileId = row.cloudFileId;
-        if (fileId == null) throw SyncProblem('有${_word(kind)}找不到雲端的那一份，請稍後再試');
-        await cloud.downloadToFile(fileId, tmp);
-      }
-      await tmp.rename(target.path);
-    } finally {
-      if (await tmp.exists()) await tmp.delete();
+      await store.addMedia(id, kind);
+    } catch (_) {
+      // Full to the last byte: without this file the database can be written again.
+      await deleteIfThere(file);
+      rethrow;
     }
+    await store.markUnseen(id, kind);
+    return true;
   }
 
   Future<void> _bindAccount() async {
@@ -245,12 +312,35 @@ class SyncEngine extends ChangeNotifier {
       throw const SyncProblem('需要雲端硬碟的權限才能開啟');
     }
     final previous = await store.getSetting(SyncKeys.account);
-    if (previous != null && previous != user.sub && (await store.mediaRows()).any((r) => !r.hasLocal)) {
-      throw const SyncProblem('有圖片或影片只存在另一個 Google 帳號的雲端硬碟。請先登入原本的帳號，關閉「圖片與影片存到雲端」把它們下載回手機。');
+    if (previous != null && previous != user.sub && await _anyOnlyInCloud()) {
+      throw const SyncProblem(_inOtherAccount);
     }
     // Another account's Drive: forget where images and videos were stored there; they upload again.
     if (previous != user.sub) await store.forgetMediaCloud();
     await store.setSetting(SyncKeys.account, user.sub);
+  }
+
+  static const _inOtherAccount = '有圖片或影片只存在另一個 Google 帳號的雲端硬碟。請先登入原本的帳號，把「圖片與影片存到雲端」關掉，'
+      '讓它們下載回手機（本來就關著的話，先打開再關掉）';
+
+  /// Whether the signed-in account is the one the cloud data belongs to.
+  ///
+  /// ★ Asked with another account, Drive answers "not found" for every file, as if all were deleted.
+  Future<bool> _rightAccount() async {
+    final account = await store.getSetting(SyncKeys.account);
+    return account == null || account == auth.user?.sub;
+  }
+
+  Future<bool> _anyOnlyInCloud() async {
+    final rows = {for (final r in await store.mediaRows()) r.id: r};
+    for (final MapEntry(key: id, value: kind) in (await store.mediaInUse()).entries) {
+      final row = rows[id];
+      // A row that names no place in the cloud: never uploaded, or lost (Store.markLost). No row at all:
+      // uploaded by another phone, or by this one before the app was installed again.
+      if (row != null && row.cloudFileId == null) continue;
+      if (!await store.mediaFile(id, kind).exists()) return true;
+    }
+    return false;
   }
 
   // ── Running ────────────────────────────────────────────────
@@ -272,9 +362,14 @@ class SyncEngine extends ChangeNotifier {
     _held = true;
     try {
       final diaries = await diariesOn, media = await mediaOn;
-      if (!diaries && !media) return;
       final user = auth.user;
       if (user == null) return;
+      if (!diaries && !media) {
+        _lastRun = DateTime.now();
+        // Nothing syncs, but what is in the cache ends all the same.
+        if (await _rightAccount()) await _endCached();
+        return;
+      }
       if (await store.getSetting(SyncKeys.account) != user.sub) {
         _fail('目前登入的帳號跟雲端同步的帳號不同。請換回原本的帳號，或把雲端同步關掉再打開，改用這個帳號。');
         return;
@@ -284,8 +379,13 @@ class SyncEngine extends ChangeNotifier {
       notifyListeners();
       try {
         final cloud = _cloud(interactive: interactive);
-        if (diaries) await _syncDiaries(cloud);
-        if (media) await _syncMedia(cloud);
+        try {
+          if (diaries) await _syncDiaries(cloud);
+        } finally {
+          // Whatever stops the diaries or the uploads (a full Drive, say) must not keep these from ending.
+          await _endCached();
+        }
+        if (media) await _syncMedia(cloud, free: !await _switchingOff());
         state = SyncState.ok;
         lastError = null;
         _retries = 0;
@@ -454,8 +554,66 @@ class SyncEngine extends ChangeNotifier {
 
   // ── Images and videos ──────────────────────────────────────
 
-  Future<void> _syncMedia(CloudStore cloud) async {
-    await store.adoptImageFiles();
+  /// The cloud's copy of an image or video as it is now: the one the table names or, when that is gone
+  /// or in the trash, or the table names none (another phone uploaded it), the one with its name. null
+  /// when there is none.
+  Future<CloudFile?> _cloudCopy(CloudStore cloud, String id, MediaKind kind) async {
+    final known = (await store.mediaRow(id))?.cloudFileId;
+    if (known != null) {
+      final copy = await cloud.metadata(known);
+      if (copy != null && !copy.trashed) return copy;
+    }
+    final named = await cloud.findByName('$id.${kind.ext}');
+    if (named != null && known != null) await store.setMediaCloud(id, fileId: named.id, md5: named.md5);
+    return named;
+  }
+
+  /// Ends the cached files nobody has looked at for a while (Store.dueCached), all of them. Never throws:
+  /// what can't be settled now is asked about again with the next pass.
+  ///
+  /// ★ One that a diary uses goes only when the cloud has it. Otherwise it is the last copy there is
+  ///   (the user deleted the cloud's; and up to 2.1.0 the app freed the phone's file without asking), so
+  ///   it becomes the phone's own again and uploads like a new one.
+  Future<void> _endCached() async {
+    try {
+      await _endDue(_cloud(interactive: false));
+    } catch (e) {
+      AppLog.warn('sync.cached_not_ended', {'type': e.runtimeType.toString()});
+    }
+  }
+
+  Future<void> _endDue(CloudStore cloud) async {
+    final due = await store.dueCached();
+    if (due.isEmpty) return;
+    final used = await store.mediaInUse();
+    var kept = 0;
+    await _together(due, imageUploadsAtOnce, (file) async {
+      final (id, kind) = file;
+      try {
+        final needless = !used.containsKey(id) || await _cloudCopy(cloud, id, kind) != null;
+        // Looked at only now: asking took a while, and it may have been opened meanwhile.
+        if (playing.contains(id) || !await store.isDue(id, kind)) return;
+        if (needless) {
+          await store.dropCached(id, kind);
+        } else if (await store.takeFromCache(id, kind, move: true)) {
+          kept++;
+        }
+      } on FileSystemException catch (e) {
+        // No room for it, or Android cleared the folder just now. It stays where it is for a later pass.
+        AppLog.warn('sync.last_copy_stays_cached', {'type': e.runtimeType.toString()});
+      } on CloudError catch (e) {
+        if (e.kind == 'network') rethrow;
+        // The cloud had no answer about this one: the others needn't wait for it.
+        AppLog.warn('sync.one_not_ended', {'kind': e.kind});
+      }
+    });
+    AppLog.info('sync.cached_ended', {'n': due.length, 'last_copies': kept});
+  }
+
+  /// [free]: whether the phone's copy goes once the cloud has the file (not while the switch is being
+  /// turned off, see [_switchingOff]).
+  Future<void> _syncMedia(CloudStore cloud, {required bool free}) async {
+    await store.recordLocalFiles();
     // 「全心日記/圖片」 has always been created by the first pass. 「全心日記/影片」 is only created once
     // there is a video to put in it, so a user without videos gets no empty folder.
     final folders = <MediaKind, String>{MediaKind.image: await cloud.folder(imageFolder)};
@@ -463,6 +621,7 @@ class SyncEngine extends ChangeNotifier {
     final uploaded = {for (final k in MediaKind.values) k: 0};
     var removed = 0;
     final toUpload = {for (final k in MediaKind.values) k: <MediaRow>[]};
+    final toFree = <MediaRow>[];
     for (final row in await store.mediaRows()) {
       final kind = MediaKind.of(row.kind);
       final inDiary = used.diaries.contains(row.id);
@@ -470,16 +629,34 @@ class SyncEngine extends ChangeNotifier {
       if (row.cloudFileId == null && row.hasLocal && inDiary) {
         toUpload[kind]!.add(row);
       } else if (row.cloudFileId != null && row.hasLocal && inDiary && !inDraft) {
-        // Already in the cloud (e.g. switched off and on again): just free the phone's copy.
-        await _freeLocal(row.id, kind, row.cloudMd5);
+        // In the cloud already, and still on the phone: switched off and on again, the app closed
+        // before the phone's copy was deleted, a video that was being played then, or the cloud told no
+        // MD5 that is this file's.
+        if (free) toFree.add(row);
       } else if (row.cloudFileId != null && !inDiary && !inDraft) {
         // No diary uses it any more: remove the cloud copy, then the row.
-        await cloud.delete(row.cloudFileId!);
-        await store.cachedMediaFile(row.id, kind).delete().catchError((_) => File(''));
+        try {
+          await cloud.delete(row.cloudFileId!);
+        } on CloudError catch (e) {
+          if (e.kind == 'network') rethrow;
+          // Refused: tried again with every pass, and keeps nothing from being uploaded.
+          AppLog.warn('sync.media_not_removed', {'kind': e.kind});
+          continue;
+        }
+        await store.dropCached(row.id, kind);
         if (!row.hasLocal || !await store.mediaFile(row.id, kind).exists()) await store.deleteMediaRow(row.id);
         removed++;
       }
     }
+    await _together(toFree, imageUploadsAtOnce, (row) async {
+      try {
+        if (!await _freeIfInCloud(cloud, row)) toUpload[MediaKind.of(row.kind)]!.add(row);
+      } on CloudError catch (e) {
+        if (e.kind == 'network') rethrow;
+        // No answer about this one: it stays on the phone, and keeps nothing from being uploaded.
+        AppLog.warn('sync.media_not_freed', {'kind': e.kind});
+      }
+    });
     // Uploads last, images several at a time: an image is a few hundred KB, so one after another
     // most of the time goes to waiting for Drive's answers, not to sending. A video goes alone: it
     // is large, and each one in flight holds a piece of it in memory (DriveStore.uploadChunkSize).
@@ -494,7 +671,12 @@ class SyncEngine extends ChangeNotifier {
       if (rows.isEmpty || hold) continue;
       final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
       await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
-        if (await _upload(cloud, folder, row)) uploaded[kind] = uploaded[kind]! + 1;
+        try {
+          if (await _upload(cloud, folder, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
+        } catch (_) {
+          // Its diary was deleted just now, and the file with it: there is nothing to upload any more.
+          if (await store.mediaFile(row.id, kind).exists()) rethrow;
+        }
       });
     }
     AppLog.info('sync.media',
@@ -531,12 +713,29 @@ class SyncEngine extends ChangeNotifier {
 
   /// Uploads the phone's copy, then frees it. false when there was nothing to upload or the upload
   /// was thrown away.
-  Future<bool> _upload(CloudStore cloud, String folder, MediaRow row) async {
+  Future<bool> _upload(CloudStore cloud, String folder, MediaRow row, {required bool free}) async {
     final kind = MediaKind.of(row.kind);
     final file = store.mediaFile(row.id, kind);
     if (!await file.exists()) return false;
     final md5Local = await _md5Of(file);
+    if (row.cloudFileId == null && await diariesOn) {
+      // The cloud may have it already: another phone's, or this one's from before the app was installed
+      // again, brought back by turning the switch off. It isn't uploaded a second time, and is without a
+      // row again as it was before: only the phone that uploaded a file deletes it from the cloud. (With
+      // the diaries not synced, a diary deleted on one phone stays on the other: each has its own copy.)
+      final there = await _cloudCopy(cloud, row.id, kind);
+      if (there != null && there.md5 == md5Local) {
+        if (free) await _freeLocal(row.id, kind, there.md5);
+        if (!await file.exists()) await store.deleteMediaRow(row.id);
+        return false;
+      }
+    }
     final uploaded = await cloud.upload(folder, '${row.id}.${kind.ext}', file.openRead(), await file.length(), kind.mime);
+    if (uploaded.trashed) {
+      // The folder went to the trash while this pass was running, and everything put into it with it.
+      // The pass ends here; the next one looks for the folder again and makes a new one.
+      throw const CloudError('folder_trashed', '雲端硬碟的「全心日記」資料夾在垃圾桶裡，之前上傳的圖片與影片只剩那裡的一份。請到雲端硬碟的垃圾桶把它還原');
+    }
     if (uploaded.md5 != null && uploaded.md5 != md5Local) {
       // Corrupted on the way (or the file changed while uploading): remove the bad copy, keep ours,
       // try again next time.
@@ -544,22 +743,49 @@ class SyncEngine extends ChangeNotifier {
       await cloud.delete(uploaded.id);
       return false;
     }
-    await store.setMediaCloud(row.id, fileId: uploaded.id, md5: md5Local);
-    await _freeLocal(row.id, kind, md5Local);
+    if (!await store.setMediaCloud(row.id, fileId: uploaded.id, md5: uploaded.md5)) {
+      // Its diary was deleted while it was going up, and the phone's file and row with it: nothing would
+      // ever delete this copy.
+      await cloud.delete(uploaded.id);
+      return false;
+    }
+    if (free) await _freeLocal(row.id, kind, uploaded.md5);
     return true;
   }
 
-  /// Deletes the phone's copy only when it matches what's in the cloud.
+  /// Frees a file that the table says is in the cloud. false when the cloud doesn't have it any more;
+  /// then it uploads again.
+  Future<bool> _freeIfInCloud(CloudStore cloud, MediaRow row) async {
+    final kind = MediaKind.of(row.kind);
+    if (!await store.mediaFile(row.id, kind).exists()) {
+      await store.setMediaLocal(row.id, false);
+      return true;
+    }
+    final copy = await _cloudCopy(cloud, row.id, kind);
+    if (copy == null) {
+      AppLog.warn('sync.media_gone_from_cloud', {'kind': kind.code});
+      await store.forgetMediaCloud(row.id);
+      return false;
+    }
+    await _freeLocal(row.id, kind, copy.md5);
+    return true;
+  }
+
+  /// Gives up the phone's own file (Store.giveUpOwn), and only when [cloudMd5] — what the cloud itself
+  /// just reported for its copy — is this file's.
+  ///
+  /// ★ The cloud's copy is the only one from here on. Nothing reported means nothing was checked: the
+  ///   phone's copy stays, and the next pass asks again (_freeIfInCloud).
   Future<void> _freeLocal(String id, MediaKind kind, String? cloudMd5) async {
     final file = store.mediaFile(id, kind);
     if (!await file.exists()) return store.setMediaLocal(id, false);
-    if (cloudMd5 == null || await _md5Of(file) != cloudMd5) return;
-    // Keep a cached copy so it still shows (or plays) right away on this phone.
-    final cached = store.cachedMediaFile(id, kind);
-    await cached.parent.create(recursive: true);
-    await file.copy(cached.path);
-    await file.delete();
-    await store.setMediaLocal(id, false);
+    if (cloudMd5 == null || await _md5Of(file) != cloudMd5) {
+      AppLog.warn('sync.media_kept', {'kind': kind.code, 'checked': cloudMd5 != null});
+      return;
+    }
+    // Moving about in a video reads its file again. It goes with a later pass.
+    if (playing.contains(id)) return;
+    await store.giveUpOwn(id, kind);
   }
 
   // ── Showing images, playing videos ─────────────────────────
@@ -567,8 +793,14 @@ class SyncEngine extends ChangeNotifier {
   final Map<String, Future<File?>> _resolving = {};
   final Map<String, ValueNotifier<double?>> _progress = {};
 
+  /// Ids of the videos being played now: their files stay on the phone meanwhile.
+  final Set<String> playing = {};
+
+  /// Why images and videos couldn't be had when they were last asked for, by id.
+  final Map<String, Fetched> notHad = {};
+
   /// The file to show for an image: the phone's copy, the cache, or a fresh download from the cloud.
-  /// null when it's only in the cloud and can't be fetched now (offline, signed out, timed out).
+  /// null when it can't be had ([notHad] says why).
   Future<File?> resolveImage(String id) => _resolve(id, MediaKind.image);
 
   /// The file to play for a video, found the same way as an image. [videoProgress] tells how far a
@@ -579,54 +811,126 @@ class SyncEngine extends ChangeNotifier {
   ValueListenable<double?> videoProgress(String id) => _progress.putIfAbsent(id, () => ValueNotifier(null));
 
   Future<File?> _resolve(String id, MediaKind kind) async {
-    final local = store.mediaFile(id, kind);
-    if (await local.exists()) return local;
-    final cached = store.cachedMediaFile(id, kind);
-    if (await cached.exists()) return cached;
+    for (final file in [store.mediaFile(id, kind), store.cachedMediaFile(id, kind)]) {
+      if (await store.markSeen(file)) return file;
+    }
     // One download per file at a time. ★ Block body: an arrow returning map.remove(id) would return
     // the stored future itself, and the future would wait on itself forever (whenComplete waits for
     // a Future its callback returns).
-    return _resolving.putIfAbsent(id, () => _download(id, kind).whenComplete(() {
+    return _resolving.putIfAbsent(id, () => _toCache(id, kind).whenComplete(() {
           _resolving.remove(id);
           _progress[id]?.value = null;
         }));
   }
 
-  Future<File?> _download(String id, MediaKind kind) async {
-    if (auth.user == null) return null;
-    try {
-      final cloud = _cloud(interactive: false);
-      final row = await store.mediaRow(id);
-      var fileId = row?.cloudFileId;
-      if (fileId == null) {
-        // Uploaded by another phone: find it by name in the folder. Only looks the folder up: showing
-        // a diary must never create a folder in the user's Drive.
-        final folder = await cloud.findFolder(folderOf(kind));
-        fileId = folder == null ? null : (await cloud.findByName(folder, '$id.${kind.ext}'))?.id;
-      }
-      if (fileId == null) return null;
-      final target = store.cachedMediaFile(id, kind);
-      await target.parent.create(recursive: true);
-      // A temporary file of its own per attempt: on timeout the download is abandoned but keeps
-      // writing, and with a shared name it would write into the next attempt's file — after that
-      // one was renamed, into the cached file itself.
-      final tmp = File('${target.path}.${Store.newId()}.part');
+  Future<File?> _toCache(String id, MediaKind kind) async {
+    final progress = kind == MediaKind.video ? _progress.putIfAbsent(id, () => ValueNotifier(null)) : null;
+    final target = store.cachedMediaFile(id, kind);
+    final got = await _fetch(id, kind, target,
+        onProgress: progress == null
+            ? null
+            : (received, total) => progress.value = total == null || total <= 0 ? null : received / total);
+    return got == Fetched.ok ? target : null;
+  }
+
+  /// Runs [use] on the file of an image or video, for an export: the phone's copy, the cached one, or
+  /// else one downloaded into [scratch] that goes again right after. Nobody is looking at it, so a
+  /// cached one stays no longer for it.
+  ///
+  /// A download is tried a few times: an export needs every one of them, and starts from nothing when
+  /// it is tried again.
+  Future<Fetched> withFile(String id, MediaKind kind, Directory scratch, Future<void> Function(File file) use) async {
+    for (final file in [store.mediaFile(id, kind), store.cachedMediaFile(id, kind)]) {
+      if (!await file.exists()) continue;
       try {
-        final progress = kind == MediaKind.video ? _progress.putIfAbsent(id, () => ValueNotifier(null)) : null;
-        await cloud
-            .downloadToFile(fileId, tmp,
-                onProgress: progress == null
-                    ? null
-                    : (received, total) => progress.value = total == null || total <= 0 ? null : received / total)
-            .timeout(kind == MediaKind.video ? VideoSpec.loadTimeout : ImageSpec.loadTimeout);
-        await tmp.rename(target.path);
-      } finally {
-        if (await tmp.exists()) await tmp.delete();
+        await use(file);
+        return Fetched.ok;
+      } on PathNotFoundException {
+        // Deleted between being found and being opened: the sync had just uploaded it, or Android
+        // cleared the cache. It is in the next place.
       }
-      return target;
-    } catch (e) {
-      AppLog.warn('sync.media_download_failed', {'kind': kind.code, 'type': e.runtimeType.toString()});
-      return null;
+    }
+    final file = File('${scratch.path}/$id.${kind.ext}');
+    final got = await _fetch(id, kind, file, tries: 3);
+    if (got != Fetched.ok) return got;
+    try {
+      await use(file);
+    } finally {
+      await deleteIfThere(file);
+    }
+    return Fetched.ok;
+  }
+
+  /// Downloads an image or video to [target], for showing or packing it.
+  Future<Fetched> _fetch(String id, MediaKind kind, File target,
+      {int tries = 1, void Function(int received, int? total)? onProgress}) async {
+    final got = await _tryFetch(id, kind, target, tries, onProgress);
+    got == Fetched.ok ? notHad.remove(id) : notHad[id] = got;
+    return got;
+  }
+
+  Future<Fetched> _tryFetch(String id, MediaKind kind, File target, int tries,
+      void Function(int received, int? total)? onProgress) async {
+    if (auth.user == null) return Fetched.signedOut;
+    if (!await _rightAccount()) return Fetched.otherAccount;
+    for (var n = 1;; n++) {
+      try {
+        final got = await _get(_cloud(interactive: false), id, kind, target,
+            limit: kind == MediaKind.video ? _videoLimit : _imageLimit, onProgress: onProgress);
+        return got ? Fetched.ok : Fetched.gone;
+      } on NotSignedIn {
+        return Fetched.signedOut;
+      } on DriveNotAuthorized {
+        return Fetched.noPermission;
+      } catch (e) {
+        AppLog.warn('sync.media_download_failed', {'kind': kind.code, 'type': e.runtimeType.toString()});
+        if (isNoRoom(e)) return Fetched.noRoom;
+        if (n == tries) {
+          return e is CloudError && e.kind == 'unauthorized' ? Fetched.noPermission : Fetched.unreachable;
+        }
+        await Future<void>.delayed(_retryPause * n);
+      }
+    }
+  }
+
+  /// Gets an image or video from the cloud to [target], there only once it is whole. false when the
+  /// cloud doesn't have it; throws when that can't be told now.
+  Future<bool> _get(CloudStore cloud, String id, MediaKind kind, File target,
+      {Duration? limit, void Function(int received, int? total)? onProgress}) async {
+    // Straight by the id in the table: asking first whether it is still there would double the wait for
+    // every image of a diary.
+    final known = (await store.mediaRow(id))?.cloudFileId;
+    if (known != null) {
+      try {
+        await _transfer(cloud, known, target, limit, onProgress);
+        return true;
+      } on CloudError catch (e) {
+        if (e.kind != 'not_found') rethrow;
+      }
+    }
+    final copy = await _cloudCopy(cloud, id, kind);
+    if (copy == null) return false;
+    await _transfer(cloud, copy.id, target, limit, onProgress);
+    return true;
+  }
+
+  Future<void> _transfer(CloudStore cloud, String fileId, File target, Duration? limit,
+      void Function(int received, int? total)? onProgress) async {
+    await target.parent.create(recursive: true);
+    // A temporary file of its own per attempt: on timeout the download is abandoned but keeps
+    // writing, and with a shared name it would write into the next attempt's file — after that
+    // one was renamed, into the target itself.
+    final tmp = File('${target.path}.${Store.newId()}.part');
+    final transfer = cloud.downloadToFile(fileId, tmp, onProgress: onProgress);
+    try {
+      await (limit == null ? transfer : transfer.timeout(limit));
+      await tmp.rename(target.path);
+    } catch (_) {
+      await deleteIfThere(tmp);
+      // Given up on, the transfer still goes on, and when the cloud hadn't answered yet it only now
+      // creates its file: that goes once the transfer ends.
+      unawaited(transfer.then((_) {}, onError: (Object _) {}).whenComplete(() => deleteIfThere(tmp)));
+      rethrow;
     }
   }
 }

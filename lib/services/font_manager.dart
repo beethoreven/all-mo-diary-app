@@ -50,13 +50,15 @@ class FontManager extends ChangeNotifier {
 
   bool isInstalling(FontInfo f) => _installs.containsKey(f.id);
 
-  /// Removes half-downloaded files left when the app was closed during an install (call at start-up,
-  /// before anything installs).
-  Future<void> cleanupPartials() async {
+  /// Removes half-downloaded files left when the app was closed during an install: at start-up, before
+  /// anything installs, or at any other time those older than [olderThan].
+  Future<void> cleanupPartials({Duration? olderThan}) async {
     try {
       if (!await dir.exists()) return;
       await for (final e in dir.list()) {
-        if (e is File && e.path.endsWith('.part')) await e.delete();
+        if (e is! File || !e.path.endsWith('.part')) continue;
+        if (olderThan != null && DateTime.now().difference(await e.lastModified()) <= olderThan) continue;
+        await e.delete();
       }
     } catch (e) {
       AppLog.warn('font.cleanup_failed', {'type': e.runtimeType.toString()});
