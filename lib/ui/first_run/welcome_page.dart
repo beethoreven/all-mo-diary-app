@@ -1,3 +1,5 @@
+import 'dart:async';
+
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -63,13 +65,31 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
         if (!await ensureSignedIn(context, ref, '從雲端取回需要先登入之前同步用的 Google 帳號。要現在登入嗎？') || !mounted) return;
         final sync = ref.read(syncEngineProvider);
         final store = ref.read(storeProvider);
-        _setStep('正在從雲端取回日記，請勿關閉 App');
+        const doing = '正在從雲端取回日記，請勿關閉 App';
+        final notice = ref.read(workNoticeProvider);
+        final phone = ref.read(videoServiceProvider).platform;
+        // Best effort: a phone that refuses only lets its screen time out as usual.
+        void awake(bool on) => unawaited(phone.keepScreenOn(on, why: 'restore').catchError((Object _) {}));
+        void show() {
+          final a = sync.arriving.value;
+          final text = a == null ? doing : '$doing（${a.done}／${a.total} 篇）';
+          _setStep(text);
+          notice.say('restore', text);
+        }
+
+        show();
+        sync.arriving.addListener(show);
+        awake(true);
         try {
           await sync.setDiariesOn(true);
           await sync.whenIdle();
         } on SyncProblem catch (e) {
           if (mounted) toast(context, e.message, duration: const Duration(seconds: 5));
           return;
+        } finally {
+          sync.arriving.removeListener(show);
+          awake(false);
+          notice.say('restore', null);
         }
         final name = await store.getSetting(Keys.userName);
         final diaries = (await store.counts())['diaries'] ?? 0;

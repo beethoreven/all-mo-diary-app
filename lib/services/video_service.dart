@@ -76,8 +76,9 @@ abstract class VideoPlatform {
   /// Stops the transcode in flight (it then throws [VideoCancelled]). Nothing happens when idle.
   Future<void> cancel();
 
-  /// Keeps the screen from switching itself off while a video plays.
-  Future<void> keepScreenOn(bool on);
+  /// Keeps the screen from switching itself off while a video plays, or [why] else. It stays on until
+  /// everything that asked for it is over.
+  Future<void> keepScreenOn(bool on, {String why = 'playing'});
 }
 
 class ChannelVideoPlatform implements VideoPlatform {
@@ -171,7 +172,8 @@ class ChannelVideoPlatform implements VideoPlatform {
   Future<void> cancel() => _channel.invokeMethod<void>('cancel');
 
   @override
-  Future<void> keepScreenOn(bool on) => _channel.invokeMethod<void>('keepScreenOn', {'on': on});
+  Future<void> keepScreenOn(bool on, {String why = 'playing'}) =>
+      _channel.invokeMethod<void>('keepScreenOn', {'on': on, 'why': why});
 }
 
 /// Adding a video to a diary.

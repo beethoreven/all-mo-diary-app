@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,6 +13,7 @@ import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/drive_store.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/sync_engine.dart';
+import 'package:allmodiary/services/work_notice.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -54,7 +56,10 @@ class _FakeApi extends ApiClient {
 }
 
 class _Phone {
-  _Phone(this.store, this.sync, this.export, this.dir, this.api);
+  _Phone(this.store, this.sync, this.export, this.dir, this.api, this.awake);
+
+  /// What the screen was told.
+  final List<bool> awake;
 
   final Store store;
   final SyncEngine sync;
@@ -62,7 +67,7 @@ class _Phone {
   final Directory dir;
   final _FakeApi api;
 
-  static Future<_Phone> create(FakeCloud cloud) async {
+  static Future<_Phone> create(FakeCloud cloud, {Duration patience = Duration.zero}) async {
     final dir = Directory.systemTemp.createTempSync('amd_export_');
     final store = Store(AppDb(NativeDatabase.memory()),
         imagesDir: Directory('${dir.path}/images'), cacheDir: Directory('${dir.path}/cache'));
@@ -71,10 +76,18 @@ class _Phone {
     final auth = AuthService(storage);
     await auth.init();
     FakeCloud factory({required bool interactive}) => cloud;
-    final sync = SyncEngine(store: store, auth: auth, cloud: factory, retryPause: Duration.zero);
+    final sync = SyncEngine(store: store, auth: auth, cloud: factory, retryPause: Duration.zero, patience: patience);
     final api = _FakeApi();
-    return _Phone(
-        store, sync, ExportService(store: store, sync: sync, appVersion: () => '0.1.0', cloud: factory, api: api), dir, api);
+    final awake = <bool>[];
+    final export = ExportService(
+        store: store,
+        sync: sync,
+        appVersion: () => '0.1.0',
+        cloud: factory,
+        api: api,
+        keepAwake: (on) async => awake.add(on),
+        patience: patience);
+    return _Phone(store, sync, export, dir, api, awake);
   }
 
   Future<void> dispose() async {
@@ -108,6 +121,118 @@ void main() {
     final file = File('${p.dir.path}/$name')..writeAsBytesSync(entry.bytes);
     return file;
   }
+
+  test('an export says what it is doing and how far it is, and keeps the screen on', () async {
+    final ids = [for (var i = 0; i < 2; i++) Store.newId()];
+    for (final (i, id) in ids.indexed) {
+      await a.store.imageFile(id).create(recursive: true);
+      await a.store.imageFile(id).writeAsBytes(List.filled(900, i));
+      await a.store.addImage(id);
+      await a.store.save(DiaryInput(
+          day: day.addDays(i),
+          title: '圖',
+          body: jsonEncode([
+            {'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}},
+            {'insert': '\n'},
+          ])));
+    }
+    final said = <String>[];
+    a.export.step.addListener(() => said.add(a.export.step.value ?? ''));
+    expect(a.export.begin('開始'), isTrue);
+    expect(a.awake, [true]);
+    await exportFrom(a);
+    a.export.end();
+    a.export.end(); // an import ends before it shows its summary, and once more after it
+    expect(a.awake, [true, false]);
+    String part(int n) => said.where((s) => s.contains('第 $n 步，共 3 步')).join();
+    expect(part(1), allOf(contains('1／2'), contains('2／2')));
+    expect(part(2), contains('100%'));
+    expect(part(3), contains('100%'));
+  });
+
+  test('the phone is told about it from the start to the end, the last word included', () async {
+    final told = <(String, String?)>[];
+    Future<void> moment() => Future<void>.delayed(const Duration(milliseconds: 60));
+    final notice = WorkNotice(
+        call: (method, text) async => told.add((method, text)), gap: const Duration(milliseconds: 20));
+    final s = ExportService(
+        store: a.store,
+        sync: a.sync,
+        appVersion: () => '0.1.0',
+        cloud: ({required interactive}) => cloud,
+        api: a.api,
+        notice: notice);
+    s.begin('正在匯出');
+    s.update('太快了');
+    s.update('正在匯出，請勿關閉 App\n第 2 步');
+    await moment();
+    // Something else runs at the same time: it asks for the service again (the first may have been refused),
+    // the notification goes with the last of them, and nobody is asked for the sync.
+    notice.say(WorkNotice.sync, '上傳');
+    s.end();
+    s.end();
+    await moment();
+    told.removeWhere((t) => t == ('update', '上傳')); // what is left of them, said once more
+    s.update('已經結束');
+    notice.say(WorkNotice.sync, '趕不上');
+    notice.say(WorkNotice.sync, null);
+    await moment();
+    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '第 2 步'), ('show', '上傳'), ('stop', null)]);
+  });
+
+  test('work of the user\'s starts the service although a sync runs already', () async {
+    final told = <(String, String?)>[];
+    final notice = WorkNotice(call: (method, text) async => told.add((method, text)));
+    notice.say(WorkNotice.sync, '上傳');
+    notice.say('transfer', '正在匯出');
+    notice.say('transfer', null);
+    notice.say(WorkNotice.sync, null);
+    await Future<void>.delayed(Duration.zero);
+    expect(told, [('show', '上傳'), ('ask', null), ('show', '正在匯出'), ('stop', null)]);
+  });
+
+  test('Drive refuses: told after a few tries, not after the whole patience', () async {
+    final p = await _Phone.create(cloud, patience: const Duration(minutes: 5));
+    addTearDown(p.dispose);
+    final id = Store.newId();
+    await p.store.save(DiaryInput(
+        day: day, title: '圖', body: jsonEncode([{'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}}, {'insert': '\n'}])));
+    cloud.files['i'] = FakeEntry('$id.jpg', [1], {}, appData: false);
+    var tries = 0;
+    cloud.beforeDownload = (_) async {
+      tries++;
+      throw const CloudError('unauthorized', '沒有權限');
+    };
+    await expectLater(p.export.export(Directory('${p.dir.path}/tmp')), throwsA(isA<ExportProblem>()));
+    expect(tries, 3);
+  });
+
+  test('the connection is gone for a while during an export: it waits, also before the upload', () async {
+    final p = await _Phone.create(cloud, patience: const Duration(seconds: 30));
+    addTearDown(p.dispose);
+    final id = Store.newId();
+    await p.store.save(DiaryInput(
+        day: day,
+        title: '圖',
+        body: jsonEncode([
+          {'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}},
+          {'insert': '\n'},
+        ])));
+    cloud.files['i'] = FakeEntry('$id.jpg', [1, 2, 3], {}, appData: false);
+    var tries = 0;
+    cloud.beforeDownload = (_) async {
+      if (++tries < 8) throw const CloudError('network', '連不上');
+    };
+    p.export.begin('開始');
+    p.export.step.addListener(() {
+      // Offline exactly when it wants to upload.
+      if (cloud.offline || !(p.export.step.value ?? '').endsWith('準備上傳')) return;
+      cloud.offline = true;
+      Timer(const Duration(seconds: 1), () => cloud.offline = false);
+    });
+    final (name: _, :missing) = await p.export.export(Directory('${p.dir.path}/tmp'));
+    expect((tries, missing), (8, 0));
+  });
 
   test('export → import on another phone brings back diaries, images and the name', () async {
     await a.store.setSetting(Keys.userName, '小明');

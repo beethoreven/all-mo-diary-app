@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,6 +6,7 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../core/constants.dart';
 import '../core/files.dart';
 import '../core/log.dart';
 import '../core/time.dart';
@@ -18,6 +20,7 @@ import 'drive_store.dart';
 import 'export_crypto.dart';
 import 'export_keys.dart';
 import 'sync_engine.dart';
+import 'work_notice.dart';
 
 class ExportProblem implements Exception {
   const ExportProblem(this.message);
@@ -84,7 +87,24 @@ class ImportAllResult {
 ///   brought from another app.
 class ExportService {
   ExportService(
-      {required this.store, required this.sync, required this.appVersion, required this.cloud, required this.api});
+      {required this.store,
+      required this.sync,
+      required this.appVersion,
+      required this.cloud,
+      required this.api,
+      this.keepAwake,
+      this.notice,
+      this.patience = Timing.exportPatience});
+
+  /// Keeps the screen on while an export or import runs: a phone whose screen goes off may stop the app, and
+  /// the transfer with it.
+  final Future<void> Function(bool on)? keepAwake;
+
+  /// Lets it go on when another app is in front.
+  final WorkNotice? notice;
+
+  /// How long an export goes on trying while the cloud can't be reached.
+  final Duration patience;
 
   final Store store;
 
@@ -113,14 +133,37 @@ class ExportService {
   bool begin(String label) {
     if (step.value != null) return false;
     step.value = label;
+    _awake(true);
+    _note(label);
     return true;
   }
 
   void update(String label) {
-    if (step.value != null) step.value = label;
+    if (step.value == null) return;
+    step.value = label;
+    _note(label);
   }
 
-  void end() => step.value = null;
+  void end() {
+    if (step.value == null) return;
+    step.value = null;
+    _awake(false);
+    _note(null);
+  }
+
+  /// The notification has one line: what is being done, without what the page asks of the user above it.
+  void _note(String? label) => notice?.say('transfer', label?.split('\n').last);
+
+  /// Best effort: a phone that refuses only lets its screen time out as usual.
+  void _awake(bool on) => unawaited(keepAwake?.call(on).catchError((Object _) {}));
+
+  /// What the page says while an export runs: always what it is doing and how far it is.
+  void _tell(int part, String doing) => update('正在匯出，請勿關閉 App\n第 $part 步，共 3 步：$doing');
+
+  static String _mb(int bytes) => (bytes / 1024 / 1024).toStringAsFixed(bytes < 10 * 1024 * 1024 ? 1 : 0);
+
+  static String _of(int done, int total) =>
+      '${_mb(done)}／${_mb(total)} MB（${total == 0 ? 100 : done * 100 ~/ total}%）';
 
   static String fileName(DateTime local) {
     String two(int v) => v.toString().padLeft(2, '0');
@@ -169,11 +212,17 @@ class ExportService {
         images.addAll(DiaryBody.imageIds(body));
         videos.addAll(DiaryBody.videoIds(body));
       }
+      var packed = 0;
       // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed:
       // the phone never holds more than one of them for the export, and none once it is over.
       Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
         final what = kind == MediaKind.video ? '影片' : '圖片';
-        switch (await sync.withFile(id, kind, tmpDir, (file) => encoder.addFile(file, name, level))) {
+        final at = '整理圖片與影片 ${++packed}／${images.length + videos.length}';
+        _tell(1, at);
+        switch (await sync.withFile(id, kind, tmpDir, (file) => encoder.addFile(file, name, level),
+            onProgress: kind == MediaKind.video
+                ? (got, total) => _tell(1, '$at，正在下載影片 ${total == null ? '${_mb(got)} MB' : _of(got, total)}')
+                : null)) {
           case Fetched.ok:
             break;
           case Fetched.gone:
@@ -206,13 +255,38 @@ class ExportService {
       keyId: key.id,
       noncePrefix: base64.encode(AmdCrypto.randomBytes(8)),
     );
-    await AmdCrypto.encryptFile(plain: zipFile, out: out, header: header, key: key.bytes);
+    await AmdCrypto.encryptFile(
+        plain: zipFile,
+        out: out,
+        header: header,
+        key: key.bytes,
+        onProgress: (done, total) => _tell(2, '加密 ${_of(done, total)}'));
     await zipFile.delete();
-    final folderId = await drive.folder(folder);
-    await drive.upload(folderId, name, out.openRead(), await out.length(), 'application/octet-stream');
+    _tell(3, '準備上傳');
+    final folderId = await _patiently(() => drive.folder(folder));
+    var line = '準備上傳';
+    await drive.upload(folderId, name, out, 'application/octet-stream',
+        patience: patience,
+        onProgress: (sent, total) => _tell(3, line = '上傳 ${_of(sent, total)}'),
+        onBreak: (broken) => _tell(3, broken ? '$line，連線中斷，正在重新連線' : line));
     await out.delete();
     AppLog.info('export.done', {'diaries': (data['diaries']! as List).length, 'missing': missing});
     return (name: name, missing: missing);
+  }
+
+  /// Goes on trying [ask] while the cloud can't be reached, for [patience]: by now the export has taken long
+  /// enough that it shouldn't start over for a moment without a network.
+  Future<T> _patiently<T>(Future<T> Function() ask) async {
+    final trying = Stopwatch()..start();
+    while (true) {
+      try {
+        return await ask();
+      } on CloudError catch (e) {
+        if (e.kind != 'network' || trying.elapsed >= patience) rethrow;
+        _tell(3, '連線中斷，正在重新連線');
+        await Future<void>.delayed(const Duration(seconds: 5));
+      }
+    }
   }
 
   /// Whether [file] starts like a zip: a transfer package (see [open]).

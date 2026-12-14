@@ -6,8 +6,10 @@ import 'package:googleapis/drive/v3.dart' as drive;
 import 'package:googleapis_auth/googleapis_auth.dart' as gauth;
 import 'package:http/io_client.dart';
 
+import '../core/constants.dart';
 import '../core/log.dart';
 import 'auth_service.dart';
+import 'resumable_upload.dart';
 
 /// 雲端檔案的基本資料。
 class CloudFile {
@@ -57,7 +59,12 @@ abstract class CloudStore {
   /// 使用者看得到的資料夾(沒有就建立),例如 ['全心日記', '圖片']。
   Future<String> folder(List<String> path);
 
-  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime);
+  /// 上傳一個檔案。大檔斷線後會從中斷的地方繼續,換了網路也一樣;[patience] 內完全沒有進度才放棄。
+  /// [onProgress]:已送出的位元組數與總數。[onBreak]:連線斷了、正在重試時是 true,恢復時是 false。
+  Future<CloudFile> upload(String folderId, String name, File file, String mime,
+      {Duration patience = Timing.uploadPatience,
+      void Function(int sent, int total)? onProgress,
+      void Function(bool broken)? onBreak});
 
   /// 下載到檔案(邊收邊寫,匯出檔可能有幾百 MB,不能整份放進記憶體)。
   /// [onProgress]:已收到的位元組數與總數(雲端沒有回報大小時總數是 null)。
@@ -74,11 +81,15 @@ abstract class CloudStore {
   Future<List<CloudFile>> listFiles();
 
   /// 丟進使用者雲端硬碟的垃圾桶,或從垃圾桶還原。已經不在了就什麼都不做。
+  /// 丟的時候在檔案上記下 [clearedMark],每一支手機都看得到;還原時拿掉。
   Future<void> setTrashed(String fileId, bool trashed);
 
   /// 永久刪除。只用在剛上傳就發現不對的檔案與匯出失敗的半成品;日記用過的檔案一律用 [setTrashed]。
   Future<void> delete(String fileId);
 }
+
+/// The property on a file that the app has put into the trash once (SyncEngine._reconcile).
+const clearedMark = 'amd_cleared';
 
 class GoogleDriveStore implements CloudStore {
   GoogleDriveStore(this.auth, {required this.interactive});
@@ -91,10 +102,15 @@ class GoogleDriveStore implements CloudStore {
   static const _fields = 'id,name,size,md5Checksum,createdTime,trashed,appProperties';
   final Map<String, String> _folderCache = {};
 
-  /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
+  /// 一般操作(列表、讀寫小檔)的時間上限
   /// (同步一次只跑一個,一個沒有上限的請求卡住,之後的同步就全部排在它後面)。
   static const _normalTimeout = Duration(seconds: 60);
-  static const _transferTimeout = Duration(minutes: 30);
+
+  /// 小檔上傳整個的時間上限。
+  static const _smallUploadTimeout = Duration(minutes: 10);
+
+  /// 超過這個大小就分段上傳,斷線可以續傳。
+  static const _smallUpload = 5 * 1024 * 1024;
 
   /// How much of a large file goes up in one request. Each piece waits for Drive's answer before
   /// the next one starts, so with the library's 1 MB a video spends most of its upload waiting,
@@ -103,7 +119,7 @@ class GoogleDriveStore implements CloudStore {
   static const uploadChunkSize = 8 * 1024 * 1024;
 
   Future<T> _call<T>(Future<T> Function(drive.DriveApi api) action,
-      {bool retried = false, Duration timeout = _normalTimeout}) async {
+      {bool retried = false, Duration? timeout = _normalTimeout}) async {
     // 不跳授權畫面時,拿權杖也要有時間上限(系統沒有回應時不要讓呼叫的人一直等);
     // 要跳畫面時是等使用者操作,不設上限。
     final tokenRequest = auth.driveAccessToken(interactive: interactive);
@@ -118,7 +134,8 @@ class GoogleDriveStore implements CloudStore {
       closeUnderlyingClient: true,
     );
     try {
-      return await action(drive.DriveApi(client)).timeout(timeout);
+      final running = action(drive.DriveApi(client));
+      return await (timeout == null ? running : running.timeout(timeout));
     } on drive.DetailedApiRequestError catch (e) {
       if (e.status == 401 && !retried) {
         await auth.dropDriveToken(token);
@@ -126,10 +143,7 @@ class GoogleDriveStore implements CloudStore {
       }
       final reason = e.errors.isNotEmpty ? e.errors.first.reason : null;
       AppLog.warn('drive.error', {'status': e.status, 'reason': reason});
-      if (e.status == 404) throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
-      if (reason == 'storageQuotaExceeded') throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
-      if (e.status == 401 || e.status == 403) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
-      throw CloudError('other', '雲端硬碟回應錯誤（${e.status}）');
+      throw _refused(e.status, reason);
     } on CloudError {
       rethrow;
     } on FileSystemException {
@@ -140,10 +154,19 @@ class GoogleDriveStore implements CloudStore {
       rethrow;
     } catch (e) {
       AppLog.warn('drive.network_error', {'type': e.runtimeType.toString()});
-      throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+      throw _noNetwork;
     } finally {
       client.close();
     }
+  }
+
+  static const _noNetwork = CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+
+  static CloudError _refused(int? status, String? reason) {
+    if (status == 404) return const CloudError('not_found', '雲端硬碟上找不到這個檔案');
+    if (reason == 'storageQuotaExceeded') return const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
+    if (status == 401 || status == 403) return const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
+    return CloudError('other', '雲端硬碟回應錯誤（$status）');
   }
 
   static CloudFile _file(drive.File f) => CloudFile(
@@ -243,34 +266,81 @@ class GoogleDriveStore implements CloudStore {
   }
 
   @override
-  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) =>
-      _call((api) async => _file(await api.files.create(
-            drive.File(name: name, parents: [folderId]),
-            uploadMedia: drive.Media(data, length, contentType: mime),
-            uploadOptions: length > 5 * 1024 * 1024
-                ? drive.ResumableUploadOptions(chunkSize: uploadChunkSize)
-                : drive.UploadOptions.defaultOptions,
-            $fields: _fields,
-          )), timeout: _transferTimeout);
+  Future<CloudFile> upload(String folderId, String name, File file, String mime,
+      {Duration patience = Timing.uploadPatience,
+      void Function(int sent, int total)? onProgress,
+      void Function(bool broken)? onBreak}) async {
+    final length = await file.length();
+    if (length > _smallUpload) return _uploadInPieces(folderId, name, file, mime, patience, onProgress, onBreak);
+    return _call((api) async => _file(await api.files.create(
+          drive.File(name: name, parents: [folderId]),
+          uploadMedia: drive.Media(file.openRead(), length, contentType: mime),
+          $fields: _fields,
+        )), timeout: _smallUploadTimeout);
+  }
+
+  Future<CloudFile> _uploadInPieces(String folderId, String name, File file, String mime, Duration patience,
+      void Function(int sent, int total)? onProgress, void Function(bool broken)? onBreak) async {
+    // 第一次拿權杖可以跳授權畫面;之後都不跳,使用者可能已經離開這個畫面。
+    if (interactive) await auth.driveAccessToken(interactive: true);
+    final Map<String, Object?> m;
+    try {
+      m = await ResumableUpload(
+        start: Uri.https('www.googleapis.com', '/upload/drive/v3/files', {'uploadType': 'resumable', 'fields': _fields}),
+        file: file,
+        metadata: {'name': name, 'parents': [folderId]},
+        mime: mime,
+        token: () async {
+          try {
+            return await auth.driveAccessToken(interactive: false).timeout(_normalTimeout);
+          } on NotSignedIn {
+            rethrow;
+          } on DriveNotAuthorized {
+            rethrow;
+          } catch (_) {
+            // 權杖過期時要連網路換新的,斷線時拿不到:當成斷線,稍後再試。
+            throw TimeoutException('token');
+          }
+        },
+        tokenRefused: auth.dropDriveToken,
+        patience: patience,
+        chunkSize: uploadChunkSize,
+        onProgress: onProgress,
+        onBreak: onBreak,
+      ).run();
+    } on UploadRefused catch (e) {
+      AppLog.warn('drive.error', {'status': e.status, 'reason': e.reason});
+      throw _refused(e.status, e.reason);
+    } on UploadStalled {
+      AppLog.warn('drive.upload_stalled');
+      throw _noNetwork;
+    }
+    if (m['id'] is String) return _file(drive.File.fromJson(m));
+    // 最後一段的回覆沒有收到,之後問到的只有「全部收到了」:用檔名找回來。
+    final found = await findByName(name);
+    if (found == null) throw _noNetwork;
+    return found;
+  }
 
   @override
   Future<void> downloadToFile(String fileId, File target, {void Function(int received, int? total)? onProgress}) =>
       _call((api) async {
-        final media = await api.files.get(fileId, downloadOptions: drive.DownloadOptions.fullMedia) as drive.Media;
+        final media = await api.files
+            .get(fileId, downloadOptions: drive.DownloadOptions.fullMedia)
+            .timeout(_normalTimeout) as drive.Media;
         final sink = target.openWrite();
         var received = 0;
         try {
-          await sink.addStream(onProgress == null
-              ? media.stream
-              : media.stream.map((chunk) {
-                  received += chunk.length;
-                  onProgress(received, media.length);
-                  return chunk;
-                }));
+          // 不限總共多久,只限多久沒有收到東西:大檔在慢的網路上可能要很久。
+          await sink.addStream(media.stream.timeout(Timing.transferQuiet).map((chunk) {
+            received += chunk.length;
+            onProgress?.call(received, media.length);
+            return chunk;
+          }));
         } finally {
           await sink.close();
         }
-      }, timeout: _transferTimeout);
+      }, timeout: null);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {
@@ -318,7 +388,9 @@ class GoogleDriveStore implements CloudStore {
   @override
   Future<void> setTrashed(String fileId, bool trashed) async {
     try {
-      await _call((api) => api.files.update(drive.File(trashed: trashed), fileId, $fields: 'id'));
+      await _call((api) => api.files.update(
+          drive.File(trashed: trashed, appProperties: {clearedMark: trashed ? '1' : null}), fileId,
+          $fields: 'id'));
     } on CloudError catch (e) {
       if (e.kind != 'not_found') rethrow;
     }

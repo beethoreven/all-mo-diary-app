@@ -113,6 +113,8 @@ class SyncEngine extends ChangeNotifier {
     this._imageLimit = ImageSpec.loadTimeout,
     this._videoLimit = VideoSpec.loadTimeout,
     this._retryPause = const Duration(seconds: 2),
+    this._patience = Timing.exportPatience,
+    this.onLongWork,
   })  : _cloud = cloud, // ignore: prefer_initializing_formals
         _onWifi = onWifi ?? _always;
 
@@ -127,6 +129,19 @@ class SyncEngine extends ChangeNotifier {
 
   /// The wait before a download is tried again, longer each time.
   final Duration _retryPause;
+
+  /// How long an export goes on trying to download a file.
+  final Duration _patience;
+
+  /// Told what is going on while it takes long (many files going up or coming back); null when it is over.
+  final void Function(String? text)? onLongWork;
+
+  /// From here on it counts as long.
+  static const _longFromBytes = 20 * 1024 * 1024;
+
+  /// How many of the diaries that are newer in the cloud have arrived in this pass; null while none are on
+  /// their way.
+  final ValueNotifier<({int done, int total})?> arriving = ValueNotifier(null);
 
   /// Images and videos the last pass left on the phone because 「只在 Wi‑Fi 上傳圖片與影片」 is on
   /// and the phone wasn't on Wi‑Fi. They go up with a pass made on Wi‑Fi.
@@ -299,7 +314,8 @@ class SyncEngine extends ChangeNotifier {
     var missing = 0;
     try {
       await store.recordLocalFiles();
-      for (final (id, kind) in elsewhere) {
+      for (final (i, (id, kind)) in elsewhere.indexed) {
+        onLongWork?.call('正在把圖片與影片下載回手機（${i + 1}／${elsewhere.length}）');
         // Copied only while it is being played (moving about in a video reads its file again); the cached
         // one then goes with the next clean-up.
         if (await store.takeFromCache(id, kind, move: !playing.contains(id))) {
@@ -341,6 +357,8 @@ class SyncEngine extends ChangeNotifier {
       // What an earlier, broken-off try brought back goes with the next pass.
       _again = true;
       throw const SyncProblem('下載失敗，手機的空間不足，所以沒有關閉。這次下載的檔案已經清掉，圖片與影片都還在雲端。請先騰出空間再試');
+    } finally {
+      onLongWork?.call(null);
     }
   }
 
@@ -434,7 +452,7 @@ class SyncEngine extends ChangeNotifier {
           await _endCached();
         }
         if (media) await _syncMedia(cloud, free: !await _switchingOff());
-        if (known.all || !diaries) await _reconcile(cloud, known, media: media);
+        if (known.all || !diaries) await _reconcile(cloud, known, media: media, now: interactive);
         state = SyncState.ok;
         lastError = null;
         _retries = 0;
@@ -540,19 +558,22 @@ class SyncEngine extends ChangeNotifier {
     final elsewhere = <String>{};
 
     // Cloud → phone: anything newer in the cloud than here.
-    for (final e in cloudDiaries.entries) {
+    bool isNews(MapEntry<String, CloudFile> e) {
       final cloudU = int.tryParse(e.value.props['u'] ?? '') ?? 0;
       final mine = local[e.key];
-      if (mine != null && mine.updatedAt > cloudU) continue;
+      if (mine == null) return true;
       // Same version: nothing to do, except once after an upgrade (see SyncKeys.refetchDiaries). A
       // diary changed here is never replaced; it goes up below.
-      if (mine != null && mine.updatedAt == cloudU && (!refetch || mine.dirty)) continue;
+      return mine.updatedAt == cloudU ? refetch && !mine.dirty : mine.updatedAt < cloudU;
+    }
+
+    Future<void> take(MapEntry<String, CloudFile> e) async {
       final raw = await cloud.readAppData(e.value.id);
       final remote = _decode((jsonDecode(utf8.decode(raw)) as Map).cast<String, Object?>());
       if (remote == null) {
         // From a newer version of the app.
         all = false;
-        continue;
+        return;
       }
       switch (await store.applyRemote(remote)) {
         case Applied.done:
@@ -565,6 +586,16 @@ class SyncEngine extends ChangeNotifier {
           elsewhere.addAll(DiaryBody.mediaIds(remote.body));
           AppLog.warn('sync.day_taken');
       }
+    }
+
+    final news = cloudDiaries.entries.where(isNews).toList();
+    try {
+      for (final (i, e) in news.indexed) {
+        arriving.value = (done: i, total: news.length);
+        await take(e);
+      }
+    } finally {
+      arriving.value = null;
     }
 
     // Phone → cloud: changed here and newer than the cloud copy.
@@ -719,21 +750,49 @@ class SyncEngine extends ChangeNotifier {
     final hold = waiting > 0 && await _on(SyncKeys.mediaWifiOnly) && !await _onWifi();
     heldForWifi = hold ? waiting : 0;
     if (hold) AppLog.info('sync.media_held_for_wifi', {'n': waiting});
-    for (final kind in MediaKind.values) {
-      final rows = toUpload[kind]!;
-      if (rows.isEmpty || hold) continue;
-      final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
-      await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
-        try {
-          if (await _upload(cloud, folder, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
-        } catch (_) {
-          // Its diary was deleted just now, and the file with it: there is nothing to upload any more.
-          if (await store.mediaFile(row.id, kind).exists()) rethrow;
-        }
-      });
+    final long = !hold && await _isLong(toUpload);
+    var gone = 0;
+    void tell() {
+      if (long) onLongWork?.call('正在上傳圖片與影片（$gone／$waiting）');
+    }
+
+    tell();
+    try {
+      for (final kind in MediaKind.values) {
+        final rows = toUpload[kind]!;
+        if (rows.isEmpty || hold) continue;
+        final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
+        await _together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
+          try {
+            if (await _upload(cloud, folder, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
+            gone++;
+            tell();
+          } catch (_) {
+            // Its diary was deleted just now, and the file with it: there is nothing to upload any more.
+            if (await store.mediaFile(row.id, kind).exists()) rethrow;
+          }
+        });
+      }
+    } finally {
+      if (long) onLongWork?.call(null);
     }
     AppLog.info('sync.media',
         {'up': uploaded[MediaKind.image], 'up_videos': uploaded[MediaKind.video]});
+  }
+
+  Future<bool> _isLong(Map<MediaKind, List<MediaRow>> files) async {
+    var sum = 0;
+    for (final MapEntry(key: kind, value: rows) in files.entries) {
+      for (final row in rows) {
+        try {
+          sum += await store.mediaFile(row.id, kind).length();
+        } on FileSystemException {
+          // Deleted meanwhile.
+        }
+        if (sum >= _longFromBytes) return true;
+      }
+    }
+    return false;
   }
 
   /// How many images go up at the same time.
@@ -787,7 +846,7 @@ class SyncEngine extends ChangeNotifier {
     //   next time: no synced diary would ever have had it, and nobody would clear it from the cloud. Noted
     //   before it goes: the cloud may get it without this phone hearing so.
     if (await diariesOn) await store.noteSynced([row.id]);
-    final uploaded = await cloud.upload(folder, '${row.id}.${kind.ext}', file.openRead(), await file.length(), kind.mime);
+    final uploaded = await cloud.upload(folder, '${row.id}.${kind.ext}', file, kind.mime);
     if (uploaded.trashed) {
       // The folder went to the trash while this pass was running, and everything put into it with it.
       // The pass ends here; the next one looks for the folder again and makes a new one.
@@ -849,21 +908,22 @@ class SyncEngine extends ChangeNotifier {
 
   // ── In step with the diaries ───────────────────────────────
 
-  /// Once a day: compares the images and videos in the user's Drive with what the diaries use, whichever
-  /// phone uploaded them.
+  /// Once a day, and whenever the user asks for a sync ([now]): compares the images and videos in the user's
+  /// Drive with what the diaries use, whichever phone uploaded them.
   ///
   /// - Seen in a synced diary before, used by nothing now, and there for [Timing.cloudUnusedKeep]: into
   ///   Drive's trash, where it can still be got back for 30 days. A newer one may belong to a diary
-  ///   another phone hasn't sent yet. ★ Never one this phone hasn't seen in a synced diary: a phone whose
+  ///   another phone hasn't sent yet. Only once, whichever phone did it (clearedMark): one that the user
+  ///   takes out of the trash is left to them. ★ Never one this phone hasn't seen in a synced diary: a phone whose
   ///   diaries aren't synced may be using it (Store.syncedMedia). And none at all without knowing every
   ///   diary ([known]).
   /// - Used, but in the trash: taken out again.
   /// - Used, and nowhere in the cloud: uploads again when this phone has it.
   ///
   /// Drafts count as using, and so do diaries whose day is taken here. Other files are left alone.
-  Future<void> _reconcile(CloudStore cloud, _Known known, {required bool media}) async {
+  Future<void> _reconcile(CloudStore cloud, _Known known, {required bool media, required bool now}) async {
     final today = '${TimeRules.today()}';
-    if (await store.getSetting(SyncKeys.reconciledDay) == today) return;
+    if (!now && await store.getSetting(SyncKeys.reconciledDay) == today) return;
     // ★ The files first, then what is in use: a file that came after this list isn't judged.
     final live = <(String, CloudFile)>[], trashed = <String, CloudFile>{};
     for (final f in await cloud.listFiles()) {
@@ -890,12 +950,17 @@ class SyncEngine extends ChangeNotifier {
 
     final there = <String>{};
     for (final (id, f) in live) {
-      if (!seen.containsKey(id) || used.containsKey(id) || known.elsewhere.contains(id) ||
+      final marked = f.props.containsKey(clearedMark);
+      if (marked && used.containsKey(id)) {
+        // In use again: once nothing uses it any more it is to go like any other.
+        await change(() => cloud.setTrashed(f.id, false));
+      }
+      // Marked and here all the same: the user took it out of the trash, and means to keep it.
+      if (marked || !seen.containsKey(id) || used.containsKey(id) || known.elsewhere.contains(id) ||
           f.createdAt == null || f.createdAt!.isAfter(before) || !await change(() => cloud.setTrashed(f.id, true))) {
         there.add(id);
       } else {
         cleared++;
-        // Not twice: the user may take it out again to keep it.
         await store.forgetSynced(id);
       }
     }
@@ -998,9 +1063,10 @@ class SyncEngine extends ChangeNotifier {
   /// else one downloaded into [scratch] that goes again right after. Nobody is looking at it, so a
   /// cached one stays no longer for it.
   ///
-  /// A download is tried a few times: an export needs every one of them, and starts from nothing when
+  /// A download is tried for a while: an export needs every one of them, and starts from nothing when
   /// it is tried again.
-  Future<Fetched> withFile(String id, MediaKind kind, Directory scratch, Future<void> Function(File file) use) async {
+  Future<Fetched> withFile(String id, MediaKind kind, Directory scratch, Future<void> Function(File file) use,
+      {void Function(int received, int? total)? onProgress}) async {
     for (final file in [store.mediaFile(id, kind), store.cachedMediaFile(id, kind)]) {
       if (!await file.exists()) continue;
       try {
@@ -1012,7 +1078,7 @@ class SyncEngine extends ChangeNotifier {
       }
     }
     final file = File('${scratch.path}/$id.${kind.ext}');
-    final got = await _fetch(id, kind, file, tries: 3);
+    final got = await _fetch(id, kind, file, patient: true, onProgress: onProgress);
     if (got != Fetched.ok) return got;
     try {
       await use(file);
@@ -1024,20 +1090,23 @@ class SyncEngine extends ChangeNotifier {
 
   /// Downloads an image or video to [target], for showing or packing it.
   Future<Fetched> _fetch(String id, MediaKind kind, File target,
-      {int tries = 1, void Function(int received, int? total)? onProgress}) async {
-    final got = await _tryFetch(id, kind, target, tries, onProgress);
+      {bool patient = false, void Function(int received, int? total)? onProgress}) async {
+    final got = await _tryFetch(id, kind, target, patient, onProgress);
     got == Fetched.ok ? notHad.remove(id) : notHad[id] = got;
     return got;
   }
 
-  Future<Fetched> _tryFetch(String id, MediaKind kind, File target, int tries,
+  Future<Fetched> _tryFetch(String id, MediaKind kind, File target, bool patient,
       void Function(int received, int? total)? onProgress) async {
     if (auth.user == null) return Fetched.signedOut;
     if (!await _rightAccount()) return Fetched.otherAccount;
+    final trying = Stopwatch()..start();
     for (var n = 1;; n++) {
       try {
         final got = await _get(_cloud(interactive: false), id, kind, target,
-            limit: kind == MediaKind.video ? _videoLimit : _imageLimit, onProgress: onProgress);
+            // Nobody is waiting in front of the screen for an export's: it may take as long as it moves
+            // (CloudStore.downloadToFile).
+            limit: patient ? null : (kind == MediaKind.video ? _videoLimit : _imageLimit), onProgress: onProgress);
         return got ? Fetched.ok : Fetched.gone;
       } on NotSignedIn {
         return Fetched.signedOut;
@@ -1046,10 +1115,12 @@ class SyncEngine extends ChangeNotifier {
       } catch (e) {
         AppLog.warn('sync.media_download_failed', {'kind': kind.code, 'type': e.runtimeType.toString()});
         if (isNoRoom(e)) return Fetched.noRoom;
-        if (n == tries) {
-          return e is CloudError && e.kind == 'unauthorized' ? Fetched.noPermission : Fetched.unreachable;
+        // Waiting doesn't bring a permission back.
+        final refused = e is CloudError && e.kind == 'unauthorized';
+        if (!patient || n >= 3 && (refused || trying.elapsed > _patience)) {
+          return refused ? Fetched.noPermission : Fetched.unreachable;
         }
-        await Future<void>.delayed(_retryPause * n);
+        await Future<void>.delayed(_retryPause * (n < 10 ? n : 10));
       }
     }
   }

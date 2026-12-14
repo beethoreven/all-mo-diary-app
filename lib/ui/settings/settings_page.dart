@@ -58,6 +58,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ..showSnackBar(SnackBar(content: Text(text), duration: duration));
     setState(() => _busy = true);
     if (working != null) say(working, const Duration(hours: 1));
+    // Many phones pause an app when the screen goes off. Best effort: one that refuses only lets it time out.
+    final phone = ref.read(videoServiceProvider).platform;
+    void awake(bool on) => unawaited(phone.keepScreenOn(on, why: 'switch').catchError((Object _) {}));
+    if (working != null || said) awake(true);
+    final notice = ref.read(workNoticeProvider);
+    if (working != null) notice.say('switch', working);
     try {
       final result = await action();
       if (result != null) {
@@ -73,6 +79,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     } catch (e) {
       say('沒有成功：$e', const Duration(seconds: 2));
     } finally {
+      awake(false);
+      notice.say('switch', null);
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -91,8 +99,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               confirm: bytes == 0 ? '關閉' : '下載並關閉');
           if (!ok || !mounted) return '';
         }
-        toast(context, on ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App',
-            duration: const Duration(hours: 1));
+        final doing = on ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App';
+        toast(context, doing, duration: const Duration(hours: 1));
+        ref.read(workNoticeProvider).say('switch', doing); // Over in _toggle.
         final int missing;
         try {
           missing = await sync.setMediaOn(on);

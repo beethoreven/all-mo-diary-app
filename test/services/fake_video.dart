@@ -88,5 +88,5 @@ class FakeVideoPlatform implements VideoPlatform {
   }
 
   @override
-  Future<void> keepScreenOn(bool on) async => screenOn.add(on);
+  Future<void> keepScreenOn(bool on, {String why = 'playing'}) async => screenOn.add(on);
 }

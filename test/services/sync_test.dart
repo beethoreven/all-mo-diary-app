@@ -30,7 +30,10 @@ class _MemoryStorage implements AuthStorage {
 
 /// One simulated phone: its own database and folders, the shared fake cloud, a signed-in account.
 class _Phone {
-  _Phone._(this.store, this.sync, this.dir);
+  _Phone._(this.store, this.sync, this.dir, this.long);
+
+  /// What the phone was told about long work.
+  final List<String?> long;
 
   final Store store;
   final SyncEngine sync;
@@ -44,6 +47,7 @@ class _Phone {
       ..values['auth_user'] = jsonEncode({'sub': sub, 'email': '$sub@example.com', 'name': null, 'photo': null});
     final auth = AuthService(storage);
     await auth.init();
+    final long = <String?>[];
     return _Phone._(
         store,
         SyncEngine(
@@ -52,8 +56,10 @@ class _Phone {
             cloud: ({required interactive}) => cloud,
             onWifi: () async => onWifi,
             imageLimit: imageLimit ?? ImageSpec.loadTimeout,
-            videoLimit: videoLimit ?? VideoSpec.loadTimeout),
-        dir);
+            videoLimit: videoLimit ?? VideoSpec.loadTimeout,
+            onLongWork: long.add),
+        dir,
+        long);
   }
 
   /// Every file on this phone (the database is in memory).
@@ -1450,6 +1456,60 @@ void main() {
     expect(cloud.trashed, isEmpty);
   });
 
+  test('what the user takes out of the trash is left alone by every phone, until a diary used it again', () async {
+    final id = await oneImage();
+    await b.sync.setDiariesOn(true);
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await reconcile(a);
+    await b.sync.syncNow();
+    cloud.trashed.clear(); // the user, in their Drive
+    for (final p in [a, b]) {
+      await reconcile(p);
+      expect(shown(), ['$id.jpg']);
+    }
+    final again = await a.store.save(DiaryInput(day: day.addDays(1), title: '又用到', body: bodyWithImage(id)));
+    await reconcile(a);
+    await a.store.delete(again.id);
+    await reconcile(a);
+    expect(shown(), isEmpty);
+  });
+
+  test('diaries on their way from the cloud are counted', () async {
+    for (var i = 0; i < 3; i++) {
+      await a.store.save(DiaryInput(day: day.addDays(i), title: '$i', body: DiaryBody.empty));
+    }
+    await a.sync.setDiariesOn(true);
+    final seen = <(int, int)?>[];
+    b.sync.arriving.addListener(() {
+      final v = b.sync.arriving.value;
+      seen.add(v == null ? null : (v.done, v.total));
+    });
+    await b.sync.setDiariesOn(true);
+    expect(seen, [(0, 3), (1, 3), (2, 3), null]);
+  });
+
+  test('much to upload or to bring back is told to the phone until it is over, a little isn\'t', () async {
+    final id = await oneImage();
+    expect(a.long, isEmpty);
+    final big = await addImage(a);
+    await a.store.imageFile(big).writeAsBytes(List.filled(21 * 1024 * 1024, 1));
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '大', body: bodyWithImage(big)));
+    cloud.beforeUpload = (_) async => throw const CloudError('network', '連不上');
+    await a.sync.syncNow();
+    expect(a.long, ['正在上傳圖片與影片（0／1）', null], reason: 'also over when it broke off');
+    cloud.beforeUpload = null;
+    a.long.clear();
+    await a.sync.syncNow();
+    expect(a.long, ['正在上傳圖片與影片（0／1）', '正在上傳圖片與影片（1／1）', null]);
+    a.long.clear();
+    await a.later(const Duration(days: 8));
+    await a.sync.syncNow();
+    await a.sync.setMediaOn(false);
+    expect(a.long.length, 3);
+    expect(a.long.last, isNull);
+    expect(await a.store.imageFile(id).exists(), isTrue);
+  });
+
   test('uploaded lately, or compared today already: it waits', () async {
     await oneImage();
     await a.store.delete((await a.store.diaryOn(day))!.id);
@@ -1460,6 +1520,23 @@ void main() {
     }
     await a.sync.syncNow();
     expect(cloud.trashed, isEmpty);
+  });
+
+  test('「現在同步」 compares right away although today\'s is done, by the same rules', () async {
+    final id = await oneImage();
+    await a.sync.syncNow();
+    cloud.trashed.add(inCloud('$id.jpg'));
+    await a.sync.syncNow();
+    expect(shown(), isEmpty, reason: 'by itself only once a day');
+    await a.sync.syncNow(interactive: true);
+    expect(shown(), ['$id.jpg']);
+
+    await a.store.delete((await a.store.diaryOn(day))!.id);
+    await a.sync.syncNow(interactive: true);
+    expect(shown(), ['$id.jpg'], reason: 'still not before 7 days');
+    cloud.files[inCloud('$id.jpg')]!.createdAt = DateTime.now().subtract(const Duration(days: 8));
+    await a.sync.syncNow(interactive: true);
+    expect(shown(), isEmpty);
   });
 
   test('never what this phone hasn\'t seen in a synced diary, nor other files', () async {

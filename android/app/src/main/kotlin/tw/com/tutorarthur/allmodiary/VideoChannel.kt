@@ -85,7 +85,7 @@ class VideoChannel(private val activity: Activity) {
                         result.success(null)
                     }
                     "keepScreenOn" -> {
-                        keepAwake("playing", call.argument<Boolean>("on") == true)
+                        keepAwake(call.argument<String>("why") ?: "playing", call.argument<Boolean>("on") == true)
                         result.success(null)
                     }
                     else -> result.notImplemented()
@@ -381,7 +381,7 @@ class VideoChannel(private val activity: Activity) {
 
     private val awake = mutableSetOf<String>()
 
-    /** The screen stays on while anything asks for it (shrinking a video, playing one). */
+    /** The screen stays on while anything asks for it (shrinking a video, playing one, an export). */
     private fun keepAwake(reason: String, on: Boolean) {
         if (on) awake.add(reason) else awake.remove(reason)
         if (awake.isEmpty()) {

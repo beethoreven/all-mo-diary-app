@@ -50,6 +50,16 @@ abstract final class Timing {
   /// from when somebody last looked at the phone's copy (or added it).
   static const cacheKeep = Duration(days: 7);
 
+  /// A transfer during which nothing moves for this long is given up (and tried again where that is worth
+  /// it). How long one takes altogether has no limit: a large file on a mobile network takes hours.
+  static const transferQuiet = Duration(minutes: 2);
+
+  /// How long a large upload goes on trying while the cloud gets no further. Short for the sync, which
+  /// holds up what comes after it and tries again by itself; long for an export, which would have to
+  /// start from nothing.
+  static const uploadPatience = Duration(minutes: 1);
+  static const exportPatience = Duration(minutes: 10);
+
   /// A file in the user's Drive that no diary uses goes to Drive's trash once it has been there this long.
   static const cloudUnusedKeep = Duration(days: 7);
 

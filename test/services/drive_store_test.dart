@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/drive_store.dart';
@@ -42,6 +44,46 @@ void main() {
     'trashed': {'id': 'trashed', 'name': 'b.jpg', 'size': '3', 'md5Checksum': 'def', 'trashed': true},
   };
 
+  /// What arrived of an upload, and whether the connection breaks during the first piece.
+  final got = BytesBuilder();
+  var breaks = false, tellsFile = true;
+
+  Future<void> takeUpload(HttpRequest request) async {
+    final response = request.response;
+    if (request.method == 'POST') {
+      got.clear();
+      response.headers.set('location', 'https://www.googleapis.com/upload/drive/v3/files?upload_id=1');
+      await request.drain<void>();
+      return response.close();
+    }
+    final body = BytesBuilder();
+    if (breaks && request.contentLength > 0) {
+      breaks = false;
+      final enough = Completer<void>();
+      request.listen((b) {
+        body.add(b);
+        if (body.length > 1024 * 1024 && !enough.isCompleted) enough.complete();
+      }, onError: (Object _) {});
+      await enough.future;
+      got.add(body.takeBytes().sublist(0, 1024 * 1024));
+      (await response.detachSocket(writeHeaders: false)).destroy();
+      return;
+    }
+    await for (final b in request) {
+      body.add(b);
+    }
+    got.add(body.takeBytes());
+    final total = int.parse(request.headers.value('content-range')!.split('/').last);
+    if (got.length < total) {
+      response
+        ..statusCode = 308
+        ..headers.set('range', 'bytes=0-${got.length - 1}');
+    } else if (tellsFile) {
+      response.write(jsonEncode(files['kept']));
+    }
+    return response.close();
+  }
+
   setUp(() async {
     GoogleSignInPlatform.instance = FakeGoogle();
     final auth = AuthService(_SignedIn());
@@ -51,6 +93,7 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       asked.add(request);
+      if (request.uri.path.startsWith('/upload/')) return takeUpload(request);
       final response = request.response..headers.contentType = ContentType.json;
       if (request.uri.path == '/drive/v3/files') {
         // Every file of that name, whatever the question says about the trash.
@@ -96,6 +139,24 @@ void main() {
   tearDown(() => server.close(force: true));
 
   Future<T> local<T>(Future<T> Function() body) => HttpOverrides.runWithHttpOverrides(body, _ToLocal(server.port));
+
+  for (final told in [true, false]) {
+    test('a large upload whose connection breaks goes on, ${told ? 'and tells the file' : 'the file is found by its name'}',
+        () async {
+      final dir = Directory.systemTemp.createTempSync('amd_drive_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final bytes = List.generate(9 * 1024 * 1024, (i) => i % 251);
+      final file = File('${dir.path}/a')..writeAsBytesSync(bytes);
+      breaks = true;
+      tellsFile = told;
+      final broken = <bool>[];
+      final up = await local(() => drive.upload('folder', 'a.jpg', file, 'image/jpeg', onBreak: broken.add));
+      expect((up.id, up.md5), ('kept', 'abc'));
+      expect(got.toBytes(), bytes);
+      expect(broken, [true, false]);
+      expect(asked.where((r) => r.method == 'POST'), hasLength(1), reason: 'not from the start');
+    });
+  }
 
   // What decides whether the phone's only copy of an image may be deleted (SyncEngine._cloudCopy).
   test('a file\'s metadata says whether it is in the trash, and its MD5', () async {

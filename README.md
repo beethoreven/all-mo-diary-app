@@ -35,7 +35,7 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 - 刪除會留下標記，另一支手機不會把刪掉的日記同步回來；任何手機上的資料，都要等它依賴的雲端步驟確定成功才刪。
 - 打開「圖片與影片存到雲端」是為了省手機空間，所以圖片與影片上傳並核對無誤後，手機上就不再長期保存。剛加的或剛看過的先留在暫存區，7 天沒看就刪，讓剛寫好的日記不必馬上重新下載；已經超過 7 天沒看的（例如剛打開開關時的舊圖片），核對無誤就直接刪。刪掉之後要看時再從雲端下載，沒有網路時看不到。「核對無誤」是指雲端當下回報的 MD5 跟手機上的檔案相同：雲端沒有回報，或檔案已經被使用者從自己的雲端硬碟刪掉，手機上的那一份就留著（後者會重新上傳）。
 - 要先打開「日記與雲端同步」，才能打開「圖片與影片存到雲端」；後者還開著時，前者不能關。因為雲端上沒有日記用到的圖片與影片，任何一支手機都能清，而只有拿得到全部日記的手機，才知道哪些沒人用。
-- 每天第一次同步成功後，App 會拿雲端上的圖片與影片跟全部日記比對：沒有日記用到、而且上傳滿 7 天的，移到雲端硬碟的垃圾桶；還用到卻在垃圾桶的，還原；還用到但雲端沒有的，由還有檔案的手機重新上傳。只清這支手機曾在同步過的日記裡看過的：其他的可能屬於另一支沒有同步日記的手機（2.2.1 以前可以只開圖片）。有任何一篇日記讀不懂時，當天不比對。
+- 每天第一次同步成功後，以及每次按「現在同步」時，App 會拿雲端上的圖片與影片跟全部日記比對：沒有日記用到、而且上傳滿 7 天的，移到雲端硬碟的垃圾桶；還用到卻在垃圾桶的，還原；還用到但雲端沒有的，由還有檔案的手機重新上傳。只清這支手機曾在同步過的日記裡看過的：其他的可能屬於另一支沒有同步日記的手機（2.2.1 以前可以只開圖片）。有任何一篇日記讀不懂時，當天不比對。
 - 還沒上傳就從日記拿掉的圖片或影片，如果那篇日記的文字已經到了雲端，手機上的檔案會多留 7 天：另一支手機可能剛好留下有那張圖的版本，而這是唯一的一份。
 - 關掉「圖片與影片存到雲端」時，先告訴使用者大約要下載多少，全部下載回手機才關。空間不足就刪掉這次下載的，開關維持開著；斷線則留著進度，下次接著做。
 - 圖片一次上傳幾張、影片一次一支並分成大塊傳，時間不會大多花在等雲端回覆。匯入完成後，圖片與影片的上傳在背景進行，不讓匯入等它。設定裡可以打開「只在 Wi‑Fi 上傳圖片與影片」（預設關）：用行動網路時先留在手機上，接上 Wi‑Fi 再上傳；日記的文字與下載不受影響。
@@ -43,6 +43,10 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 ### 匯出檔整份加密
 
 匯出把所有日記、圖片、影片打包成一個檔案放到使用者的雲端硬碟，整份用 AES-256-GCM 加密：每 1 MiB 一段個別加密，換掉、調換或截掉任何一段都解不開。金鑰放在 App 專用的雲端區域，我們拿不到，所以只有同一個 Google 帳號能匯入。檔名不帶個人資訊。
+
+大檔（匯出檔、影片）分段上傳，不限總共多久，只限多久完全沒有進度。連線斷掉或手機換了網路時，先問雲端收到哪裡，再用新的連線從那裡接著傳（`lib/services/resumable_upload.dart`）。Google 套件內建的分段上傳只在伺服器回錯誤時重試，連線斷掉就整個失敗，所以不用它。匯出與匯入期間螢幕不會自動關閉，因為有些手機在關螢幕後會讓 App 停住；匯出頁會顯示目前是第幾步、做到多少。
+
+匯出、匯入、從雲端取回與大量上傳時，App 會開一個前景服務（`WorkService.kt`、`lib/services/work_notice.dart`），切到別的 App 或關螢幕也能做完；沒有它，手機很快就會停掉 App 的網路。Android 要求這種服務顯示通知，所以使用者自己開始的工作會先問通知權限，不允許也照樣做完。從最近使用滑掉 App，或 Android 15 起一天超過 6 小時，工作就會停。
 
 匯入另外接受沒加密的「轉移包」：內容相同的 zip，在電腦上做出來，用來把其他 App 的日記搬進來。App 自己不會匯出這種檔案。
 
@@ -195,7 +199,7 @@ The app uses the backend for four things only: a once-a-day check (forced-update
 - Deleting leaves a marker so another phone can't sync a deleted diary back; nothing on a phone is deleted until the cloud step it depends on has verifiably succeeded.
 - The switch that stores images and videos in the cloud exists to save the phone's space, so once one is uploaded and checked, the phone no longer keeps it for good. What was just added or looked at stays in the cache folder until nobody has looked at it for 7 days, so that a diary just written needn't be downloaded again; what nobody has looked at for longer than that (old images when the switch is turned on) is deleted as soon as it is checked. Looking at one later downloads it again; offline it can't be shown. "Checked" means that the MD5 Drive reports at that moment is that of the phone's file: when Drive reports none, or the user has deleted the file from their own Drive, the phone's copy stays (and in the second case uploads again).
 - "Save images and videos to cloud" can only be turned on after "Sync diaries to cloud", and the latter can't be turned off while the former is on. Any phone may clear images and videos from Drive that no diary uses, and only a phone that has every diary can tell which those are.
-- After the first successful sync of each day the app compares the images and videos in Drive with all diaries. One that no diary uses, uploaded at least 7 days ago, goes to Drive's trash; one still used but in the trash is taken out; one still used but missing is uploaded again by a phone that has it. Only files this phone has seen in a synced diary are cleared: others may belong to a phone whose diaries aren't synced (up to 2.2.1 images could be turned on alone). On a day when any diary can't be read, nothing is compared.
+- After the first successful sync of each day, and every time the user presses "Sync now", the app compares the images and videos in Drive with all diaries. One that no diary uses, uploaded at least 7 days ago, goes to Drive's trash; one still used but in the trash is taken out; one still used but missing is uploaded again by a phone that has it. Only files this phone has seen in a synced diary are cleared: others may belong to a phone whose diaries aren't synced (up to 2.2.1 images could be turned on alone). On a day when any diary can't be read, nothing is compared.
 - An image or video taken out of a diary before it was uploaded stays on the phone for 7 more days if the diary's text had already reached the cloud: another phone may be keeping the version that has it, and this is the only copy.
 - Turning "Save images and videos to cloud" off first tells how much there is to download, and takes effect only once everything is back on the phone. Without enough room, what was downloaded this time is deleted and the switch stays on; when the connection drops, progress is kept for the next try.
 - Images upload a few at a time, and a video goes alone in large pieces, so the time isn't mostly spent waiting for Drive's answers. After an import, images and videos upload in the background; the import doesn't wait for them. A setting, off by default, keeps image and video uploads for Wi‑Fi: on mobile data they stay on the phone and go up once it is on Wi‑Fi; diary text and downloads are not affected.
@@ -203,6 +207,10 @@ The app uses the backend for four things only: a once-a-day check (forced-update
 ### The Export File Is Encrypted as a Whole
 
 Export packs every diary, image and video into one file in the user's Drive, encrypted with AES-256-GCM in 1 MiB segments: replacing, reordering or cutting off any segment makes it undecryptable. The key lives in the app's hidden Drive area, out of our reach, so only the same Google account can import the file. The file name carries no personal information.
+
+Large files (an export, a video) go up in pieces. There is no limit on how long that takes, only on how long nothing moves. When the connection breaks or the phone changes networks, the app asks Drive how much it has and sends the rest over a new connection (`lib/services/resumable_upload.dart`). The resumable upload of Google's library isn't used: it only tries again when the server answers with an error, and a broken connection ends it. The screen stays on during an export or import, because some phones stop an app once the screen goes off; the export page shows which step it is on and how far it is.
+
+While it exports, imports, gets diaries back from the cloud or uploads a lot, the app runs a foreground service (`WorkService.kt`, `lib/services/work_notice.dart`), so the work finishes with another app in front or the screen off; without it the phone soon cuts the app's network. Android wants a notification for such a service, so the user is asked for that permission when they start such work themselves; without it the work finishes all the same. Swiping the app away from the recent apps ends the work, and so do more than six hours a day from Android 15 on.
 
 Import also takes a "transfer package": a zip with the same contents, not encrypted, made on a computer to bring diaries from another app. The app itself never exports one.
 
