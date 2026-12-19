@@ -14,6 +14,7 @@ import 'app.dart';
 import 'core/log.dart';
 import 'data/database.dart';
 import 'data/store.dart';
+import 'services/account_wipe.dart';
 import 'services/daily_check.dart';
 import 'services/diagnostics.dart';
 import 'services/font_licenses.dart';
@@ -54,14 +55,21 @@ Future<void> main() async {
   final package = await PackageInfo.fromPlatform();
   final version = package.version;
   AppLog.info('app.start', {'version': version});
-  final fonts = FontManager(Directory(p.join(support.path, 'fonts')));
-  // Files that earlier runs left behind. Not awaited: start-up doesn't wait.
-  final housekeeping = Housekeeping(store: store, fonts: fonts, diagnostics: diagnostics);
-  unawaited(housekeeping.onStart());
   // Restores the remembered account (database) and pass (no-backup folder); never asks Google for a
   // silent sign-in (that fails on real phones and shows an account picker).
   final auth = createAuthService(store);
   await auth.init();
+  // A sign-out that deletes this phone's data, cut off by the app closing: finished before anything else
+  // runs, the sync and the clean-up of files above all (AccountWipe).
+  try {
+    await AccountWipe(store: store, auth: auth, noBackupDir: diagnostics.noBackupDir).finishIfCut();
+  } catch (e, st) {
+    AppLog.error('account_wipe.resume_failed', e, st);
+  }
+  final fonts = FontManager(Directory(p.join(support.path, 'fonts')));
+  // Files that earlier runs left behind. Not awaited: start-up doesn't wait.
+  final housekeeping = Housekeeping(store: store, fonts: fonts, diagnostics: diagnostics);
+  unawaited(housekeeping.onStart());
   runApp(ProviderScope(
     overrides: [
       storeProvider.overrideWithValue(store),

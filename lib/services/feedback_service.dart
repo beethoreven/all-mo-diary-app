@@ -95,6 +95,9 @@ class FeedbackService {
   static const _retryDayKey = 'feedback_retry_day';
   static const _retryCountKey = 'feedback_retry_count';
 
+  /// This phone's daily counts of feedback sent and retried: kept when signing out (AccountWipe).
+  static const countKeys = {_sentDayKey, _sentCountKey, _retryDayKey, _retryCountKey};
+
   Directory get _queueDir => _queueIn(diagnostics.noBackupDir);
 
   static Directory _queueIn(String noBackupDir) => Directory(p.join(noBackupDir, 'feedback_queue'));

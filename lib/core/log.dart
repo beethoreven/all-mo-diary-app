@@ -134,6 +134,32 @@ abstract final class AppLog {
     }
   }
 
+  /// Tests: forgets the folder and whatever writes are queued (a widget test's queue can be left waiting on
+  /// a clock that is gone with that test).
+  @visibleForTesting
+  static void debugReset() {
+    _dir = null;
+    _pending.clear();
+    _lastKey = null;
+    _repeat = 0;
+    _writing = Future.value();
+  }
+
+  /// 刪掉全部記錄(登出時連手機上的資料一起刪:AccountWipe;意見回饋會附上記錄,下一個帳號不能帶著這個帳號的)。
+  /// 之後寫的從新的檔案開始。跟寫入排同一條隊,不會同時動同一個檔案。
+  static Future<void> clear() {
+    _pending.clear();
+    _lastKey = null;
+    _repeat = 0;
+    return _writing = _writing.then((_) async {
+      final dir = _dir;
+      if (dir == null || !await dir.exists()) return;
+      await for (final e in dir.list()) {
+        if (e is File) await e.delete();
+      }
+    }).catchError((Object _) {});
+  }
+
   /// 最近 7 天的記錄(送意見回饋用)。
   static Future<List<Map<String, Object?>>> recent() async {
     await prune();

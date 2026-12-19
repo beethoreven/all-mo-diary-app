@@ -19,19 +19,27 @@ class Diagnostics {
   static const _crashSeenKey = 'crash_seen_at';
   static const _crashPromptKey = 'crash_prompt_at';
 
+  /// What this phone noted of its crashes: kept when signing out (AccountWipe).
+  static const crashKeys = {_crashSeenKey, _crashPromptKey};
+
   Future<void> init() async {
     noBackupDir = await PlatformInfo.noBackupDir();
     await AppLog.init(noBackupDir);
   }
 
   /// 上次原生層當機的內容(意見回饋會附上)。
-  File get crashText => File(p.join(noBackupDir, 'last_native_crash.txt'));
+  File get crashText => crashTextsIn(noBackupDir).last;
+
+  /// The native crash as written at the time (AllMoDiaryApp.kt) and as kept once read: feedback sends it
+  /// along. Deleted with the usage log when signing out deletes the phone's data (AccountWipe).
+  static List<File> crashTextsIn(String noBackupDir) =>
+      [File(p.join(noBackupDir, 'native_crash.txt')), File(p.join(noBackupDir, 'last_native_crash.txt'))];
 
   /// 當機的內容跟記錄檔一樣只留 7 天:當機當下寫的那一份(AllMoDiaryApp.kt,要進到主畫面才會被讀走)
   /// 與讀走之後存的這一份。
   Future<void> pruneCrashText() async {
     final cutoff = DateTime.now().subtract(Timing.logRetention);
-    for (final f in [File(p.join(noBackupDir, 'native_crash.txt')), crashText]) {
+    for (final f in crashTextsIn(noBackupDir)) {
       try {
         if (await f.exists() && (await f.lastModified()).isBefore(cutoff)) await f.delete();
       } on FileSystemException catch (e) {

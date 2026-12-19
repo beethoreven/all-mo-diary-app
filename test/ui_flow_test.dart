@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:allmodiary/app.dart';
+import 'package:allmodiary/core/log.dart';
 import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
@@ -56,15 +57,23 @@ void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   late Directory images;
 
+  /// The phone's no-backup folder: the pass, the usage log, crash texts. Apart from [images], which signing
+  /// out deletes.
+  late Directory noBackup;
+
   setUp(() {
     GoogleSignInPlatform.instance = _NoGooglePlatform();
     TimeRules.now = () => fixedNow;
     images = Directory.systemTemp.createTempSync('amd_ui_');
+    noBackup = Directory.systemTemp.createTempSync('amd_ui_nobackup_');
   });
 
   tearDown(() {
     TimeRules.now = DateTime.now;
-    images.deleteSync(recursive: true);
+    // Signing out deletes the phone's image folder, which is this one in these tests.
+    if (images.existsSync()) images.deleteSync(recursive: true);
+    noBackup.deleteSync(recursive: true);
+    AppLog.debugReset();
   });
 
   Future<Store> pumpApp(
@@ -82,7 +91,7 @@ void main() {
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     final store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
-    final auth = AuthService(StoreAuthStorage(store, passDir: images.path));
+    final auth = AuthService(StoreAuthStorage(store, passDir: noBackup.path));
     await tester.runAsync(() async {
       if (name != null) await store.setSetting(Keys.userName, name);
       for (final e in settings.entries) {
@@ -102,7 +111,7 @@ void main() {
         overrides: [
           storeProvider.overrideWithValue(store),
           authServiceProvider.overrideWithValue(auth),
-          diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = images.path),
+          diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = noBackup.path),
           // No backend in UI tests: the daily check and feedback stay off the network.
           apiClientProvider.overrideWithValue(api?.call(auth) ?? ApiClient(baseUrl: '')),
           // No phone to ask about its network.
@@ -1299,28 +1308,13 @@ void main() {
     await settle(tester);
   });
 
-  for (final on in [true, false]) {
-    appTest('signing out ${on ? 'says what becomes of the images in the cloud' : 'with nothing in the cloud just asks'}',
-        (tester) async {
-      await pumpApp(tester, signedIn: true, settings: {if (on) SyncKeys.media: '1'});
-      await tester.tap(find.byType(CircleAvatar));
-      await settle(tester);
-      await tester.tap(find.text('登出'));
-      await settle(tester);
-      expect(find.textContaining('要登出嗎？手機上的日記會保留。'), findsOneWidget);
-      expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
-      await tester.tap(find.text('取消'));
-      await settle(tester);
-    });
-  }
-
-  for (final answer in [200, 500]) {
-    appTest('登出所有裝置 ${answer == 200 ? 'signs this phone out once the backend has done it' : 'that fails changes nothing here'}',
+  for (final (answer, delete) in [(200, true), (200, false), (500, false)]) {
+    appTest('登出所有裝置 ${answer == 200 ? 'then signs this phone out the way 登出 does (${delete ? 'deleting' : 'cancelled: signed out, data kept'})' : 'that fails changes nothing here'}',
         (tester) async {
       final asked = <String>[];
       final store = await pumpApp(tester,
           signedIn: true,
-          before: (s) => StoreAuthStorage(s, passDir: images.path).writeAll({
+          before: (s) => StoreAuthStorage(s, passDir: noBackup.path).writeAll({
                 'auth_app_token': 'amd1.mine',
                 'auth_app_token_exp': '${DateTime(2100).millisecondsSinceEpoch ~/ 1000}',
               }),
@@ -1340,26 +1334,327 @@ void main() {
       await tester.tap(find.text('登出所有裝置'));
       await settle(tester);
       expect(find.textContaining('每一支手機（包括這支）都要重新登入'), findsOneWidget);
-      expect(find.textContaining('各手機上的日記都會保留'), findsOneWidget);
       await tester.tap(find.widgetWithText(FilledButton, '登出所有裝置'));
       for (var i = 0; i < 20; i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
         await tester.pump(const Duration(milliseconds: 50));
       }
       expect(asked, ['/all-mo-diary/api/v1/session/revoke-all Bearer amd1.mine']);
-      final user = await tester.runAsync(() => store.getSetting('auth_user'));
       if (answer == 200) {
+        // This phone goes on as 登出 does: the diaries aren't synced, so it says that all of them go.
+        expect(find.textContaining('登出會刪除手機上的全部資料'), findsOneWidget);
+        await tapAndWait(tester, find.text(delete ? '刪除並登出' : '取消'));
+      }
+      final user = await tester.runAsync(() => store.getSetting('auth_user'));
+      if (answer == 200 && delete) {
         expect(user, isNull);
-        expect(find.text('已登出所有裝置'), findsOneWidget);
-        expect(find.byTooltip('用 Google 帳號登入'), findsOneWidget);
+        expect(find.text('已登出，手機上的資料已刪除'), findsOneWidget);
+      } else if (answer == 200) {
+        // The pass here was stopped with the others': signed out all the same, keeping the data.
+        expect(user, isNull);
+        expect(find.text('其他裝置都已登出。這支手機已登出，手機上的資料都還在。'), findsOneWidget);
+        expect(File('${noBackup.path}/auth_pass.json').existsSync(), isFalse);
       } else {
         expect(user, isNotNull, reason: 'the other phones are still signed in, so this one stays too');
         expect(find.textContaining('沒有登出：伺服器忙'), findsOneWidget);
       }
-      await tester.pump(const Duration(seconds: 6));
+      await tester.pump(const Duration(seconds: 7));
       await settle(tester);
     });
   }
+
+  group('主動登出與換帳號', () {
+    const me = (sub: 'u1', email: 'me@example.com');
+    const other = (sub: 'u2', email: 'other@example.com');
+
+    Future<String?> setting(WidgetTester tester, Store store, String key) =>
+        tester.runAsync(() => store.getSetting(key)).then((v) => v);
+
+    Future<List<String>> titles(WidgetTester tester, Store store) async =>
+        [for (final r in (await tester.runAsync(store.allDiaryRows))!) if (!r.deleted) r.title]..sort();
+
+    AuthService authOf(WidgetTester tester) =>
+        ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(authServiceProvider);
+
+    DiaryInput diary(String title, {int daysAgo = 1}) =>
+        DiaryInput(day: TimeRules.today().addDays(-daysAgo), title: title, body: DiaryBody.empty);
+
+    /// The sign-in of u1 has expired: a backend is set and there is no pass.
+    ApiClient expired(AuthService auth) {
+      auth.exchange = (_) async => throw const SessionRefused();
+      return ApiClient(baseUrl: 'https://backend.test/all-mo-diary', client: MockClient((_) async => http.Response('', 404)))
+        ..auth = auth;
+    }
+
+    Future<void> signOutTapped(WidgetTester tester) async {
+      await tester.tap(find.byType(CircleAvatar));
+      await settle(tester);
+      await tapAndWait(tester, find.text('登出'));
+    }
+
+    /// The usage log and the crash texts that feedback sends along, from before signing out: written into
+    /// [logs] (where AppLog writes from now on) and the no-backup folder of these tests.
+    Future<void> leaveTraces(Directory logs) async {
+      await Directory('${logs.path}/diagnostics').create(recursive: true);
+      await File('${logs.path}/diagnostics/log-20261110.jsonl').writeAsString('{"c":"before_sign_out"}\n');
+      await AppLog.init(logs.path);
+      for (final name in ['native_crash.txt', 'last_native_crash.txt']) {
+        await File('${noBackup.path}/$name').writeAsString('crash before sign-out');
+      }
+    }
+
+    Future<bool> tracesLeft(WidgetTester tester, Directory logs) async => (await tester.runAsync(() async {
+          final logged = [
+            for (final f in Directory('${logs.path}/diagnostics').listSync().whereType<File>()) await f.readAsString(),
+          ];
+          final crashes = [
+            for (final name in ['native_crash.txt', 'last_native_crash.txt']) File('${noBackup.path}/$name').existsSync(),
+          ];
+          final log = logged.join().contains('before_sign_out');
+          expect(crashes, [log, log], reason: 'the log and the crash texts go together, or stay together');
+          return log;
+        }))!;
+
+    Future<void> signInTapped(WidgetTester tester) => tapAndWait(tester, find.byTooltip('用 Google 帳號登入'));
+
+    /// [diaries] in u1's cloud, synced from this phone before the app opens.
+    Future<void> syncedBefore(Store s, FakeCloud cloud) async {
+      await s.setSetting('auth_user', jsonEncode({'sub': me.sub, 'email': me.email, 'name': '小明'}));
+      final auth = AuthService(StoreAuthStorage(s, passDir: noBackup.path));
+      await auth.init();
+      final sync = SyncEngine(store: s, auth: auth, cloud: ({required interactive}) => cloud);
+      await sync.setDiariesOn(true);
+      expect(sync.state, SyncState.ok);
+      sync.dispose();
+    }
+
+    appTest('資料屬於 A，用 B 登入：不讓登入、不記住 B、Google 登出、資料還在、說明要怎麼換', (tester) async {
+      final google = SigningGoogle(other);
+      GoogleSignInPlatform.instance = google;
+      var exchanged = 0;
+      final store = await pumpApp(tester,
+          settings: {'data_owner': me.sub, 'data_owner_email': me.email},
+          diaries: [diary('我的日記')],
+          api: (auth) {
+            auth.exchange = (_) async {
+              exchanged++;
+              return (token: 'amd1.x', expiresAt: 4102444800);
+            };
+            return ApiClient(baseUrl: '')..auth = auth;
+          });
+      await signInTapped(tester);
+      expect(exchanged, 0, reason: 'no pass is asked for the other account');
+      expect(find.text('這支手機上的資料屬於 me@example.com。要換帳號，請先用原本的帳號登入，再登出。'), findsOneWidget);
+      expect(await setting(tester, store, 'auth_user'), isNull);
+      expect(authOf(tester).user, isNull);
+      expect(google.signOuts, 1, reason: 'the next 登入 asks which account again');
+      await tapAndWait(tester, find.text('好'));
+      expect(await titles(tester, store), ['我的日記']);
+      expect(await setting(tester, store, 'data_owner'), me.sub);
+    });
+
+    appTest('舊版只知道同步綁定的帳號：一樣擋下，說「另一個 Google 帳號」', (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(other);
+      final store = await pumpApp(tester, settings: {SyncKeys.diaries: '1', SyncKeys.account: me.sub});
+      await signInTapped(tester);
+      expect(find.textContaining('這支手機上的資料屬於 另一個 Google 帳號'), findsOneWidget);
+      expect(await setting(tester, store, 'auth_user'), isNull);
+      await tapAndWait(tester, find.text('好'));
+    });
+
+    appTest('「登入已過期」時重新登入卻選了別的帳號：一樣擋下，原本的帳號照舊記著', (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(other);
+      final store = await pumpApp(tester, signedIn: true, diaries: [diary('我的日記')], api: expired);
+      expect(authOf(tester).state, AuthState.sessionExpired);
+      await tester.tap(find.byType(CircleAvatar));
+      await settle(tester);
+      await tapAndWait(tester, find.text('重新登入'));
+      expect(find.textContaining('這支手機上的資料屬於 me@example.com'), findsOneWidget);
+      await tapAndWait(tester, find.text('好'));
+      expect(authOf(tester).user?.sub, me.sub);
+      expect(await setting(tester, store, 'auth_user'), contains('"u1"'));
+      expect(await titles(tester, store), ['我的日記']);
+    });
+
+    appTest('沒有主人時登入：主人設成這個帳號，之前寫的就是它的', (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(other);
+      final store = await pumpApp(tester, diaries: [diary('還沒登入時寫的')]);
+      await signInTapped(tester);
+      expect(authOf(tester).user?.sub, other.sub);
+      expect(await setting(tester, store, 'data_owner'), other.sub);
+      expect(await setting(tester, store, 'data_owner_email'), other.email);
+      expect(await titles(tester, store), ['還沒登入時寫的']);
+      await tester.pump(const Duration(seconds: 3));
+    });
+
+    appTest('舊版升級上來、已經登入：主人設成目前的帳號', (tester) async {
+      final store = await pumpApp(tester, signedIn: true);
+      expect(await setting(tester, store, 'data_owner'), me.sub);
+    });
+
+    appTest('登入已過期時登出：不刪資料、只登出，主人不變；之後別的帳號被擋，原帳號登入資料都在', (tester) async {
+      final google = SigningGoogle(other);
+      GoogleSignInPlatform.instance = google;
+      final cloud = FakeCloud();
+      final store = await pumpApp(tester,
+          signedIn: true,
+          settings: {SyncKeys.diaries: '1', SyncKeys.account: me.sub},
+          diaries: [diary('我的日記')],
+          overrides: [syncWith(cloud)],
+          api: expired,
+          before: (_) => leaveTraces(noBackup));
+      final calls = cloud.calls;
+      await signOutTapped(tester);
+      expect(find.text('登入已過期，這次登出不會刪除手機上的資料；要刪除，請先重新登入再登出。'), findsOneWidget);
+      await tapAndWait(tester, find.widgetWithText(FilledButton, '登出'));
+      expect(authOf(tester).user, isNull);
+      expect(await titles(tester, store), ['我的日記']);
+      expect(await setting(tester, store, Keys.userName), '小明');
+      expect(await setting(tester, store, 'data_owner'), me.sub);
+      expect(cloud.calls, calls, reason: 'nothing was checked or deleted');
+      expect(await tracesLeft(tester, noBackup), isTrue,
+          reason: 'the same account\'s phone: its usage log and crash texts stay');
+
+      await signInTapped(tester);
+      expect(find.textContaining('這支手機上的資料屬於 me@example.com'), findsOneWidget);
+      await tapAndWait(tester, find.text('好'));
+      expect(authOf(tester).user, isNull);
+
+      google.next = me;
+      await signInTapped(tester);
+      expect(authOf(tester).user?.sub, me.sub);
+      expect(await titles(tester, store), ['我的日記']);
+      await tester.pump(const Duration(seconds: 3));
+    });
+
+    appTest('雲端同步有開、全部在雲端：說明後按確認，資料全刪、回到第一次開啟的畫面、雲端不動；同帳號「從雲端取回」全部拿回',
+        (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(me);
+      final cloud = FakeCloud();
+      final logs = noBackup;
+      final store = await pumpApp(tester, diaries: [diary('第一篇', daysAgo: 2), diary('第二篇')], overrides: [syncWith(cloud)],
+          before: (s) async {
+        await syncedBefore(s, cloud);
+        await s.setSetting(Keys.theme, 'dark');
+        await leaveTraces(logs);
+      });
+      final before = cloud.snapshot;
+      expect(before.values.where((v) => v.startsWith('amd_diary_')), hasLength(2));
+      await signOutTapped(tester);
+      expect(find.text('登出後，這支手機上的日記、圖片與影片會刪除；雲端硬碟裡的保留，之後用同一個帳號登入可以取回。'), findsOneWidget);
+      await tapAndWait(tester, find.widgetWithText(FilledButton, '登出'));
+      expect(find.text('設定名字'), findsOneWidget, reason: 'the first-launch page');
+      expect(find.text('已登出，手機上的資料已刪除'), findsOneWidget);
+      expect(await titles(tester, store), isEmpty);
+      for (final k in ['auth_user', SyncKeys.diaries, SyncKeys.account, 'data_owner', Keys.userName]) {
+        expect(await setting(tester, store, k), isNull, reason: k);
+      }
+      expect(await setting(tester, store, Keys.theme), 'dark', reason: 'the phone\'s own setting stays');
+      expect(cloud.snapshot, before);
+      expect(await tracesLeft(tester, logs), isFalse,
+          reason: 'the usage log and crash texts go: the next account\'s feedback starts afresh');
+
+      await tester.pump(const Duration(seconds: 6));
+      await tapAndWait(tester, find.text('從雲端取回'));
+      await tapAndWait(tester, find.widgetWithText(FilledButton, '登入'));
+      expect(find.text('小明的日記'), findsOneWidget);
+      expect(await titles(tester, store), ['第一篇', '第二篇']);
+      expect(await setting(tester, store, 'data_owner'), me.sub);
+      expect(cloud.snapshot.values.where((v) => v.endsWith('|true')), isEmpty, reason: 'nothing in the trash');
+      await tester.pump(const Duration(seconds: 6));
+    });
+
+    appTest('雲端同步有開、有沒送出的修改（同步失敗）：列出數量，預設取消不刪；按「仍要刪除並登出」才刪', (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(me);
+      final cloud = FakeCloud();
+      final store = await pumpApp(tester, diaries: [diary('第一篇', daysAgo: 2), diary('第二篇')], overrides: [syncWith(cloud)],
+          before: (s) async {
+        await syncedBefore(s, cloud);
+        cloud.offline = true;
+        await s.save(diary('沒網路時寫的', daysAgo: 3));
+      });
+      await signOutTapped(tester);
+      expect(find.textContaining('這次沒有同步成功'), findsOneWidget);
+      expect(find.textContaining('至少還有 1 篇日記、0 個圖片與影片只在這支手機上'), findsOneWidget);
+      // A tap beside the dialog: nothing happens.
+      await tester.tapAt(const Offset(10, 10));
+      await settle(tester);
+      expect(find.textContaining('這次沒有同步成功'), findsNothing);
+      expect(await titles(tester, store), ['沒網路時寫的', '第一篇', '第二篇']);
+      expect(authOf(tester).user, isNotNull);
+
+      await signOutTapped(tester);
+      await tapAndWait(tester, find.text('取消'));
+      expect(await titles(tester, store), hasLength(3));
+
+      await signOutTapped(tester);
+      await tapAndWait(tester, find.text('仍要刪除並登出'));
+      expect(await titles(tester, store), isEmpty);
+      expect(find.text('設定名字'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+    });
+
+    appTest('只開日記同步、圖片沒存到雲端：日記用到的圖片算只在手機上，說出幾個', (tester) async {
+      GoogleSignInPlatform.instance = SigningGoogle(me);
+      final cloud = FakeCloud();
+      const id = '33333333-3333-4333-8333-333333333333';
+      final store = await pumpApp(tester, overrides: [syncWith(cloud)], before: (s) async {
+        final file = s.imageFile(id);
+        await file.create(recursive: true);
+        await file.writeAsBytes(List.filled(100, 1));
+        await s.addImage(id);
+        await s.save(DiaryInput(
+            day: TimeRules.today().addDays(-1),
+            title: '有圖',
+            body: jsonEncode([
+              {'insert': {DiaryBody.imageType: ImageRef(id, 10, 10).encode()}},
+              {'insert': '\n'},
+            ])));
+        await syncedBefore(s, cloud);
+      });
+      await signOutTapped(tester);
+      expect(find.text('還有 0 篇日記、1 個圖片與影片只在這支手機上，現在登出會永久遺失。'), findsOneWidget);
+      await tapAndWait(tester, find.text('取消'));
+      expect(await titles(tester, store), ['有圖']);
+      expect(store.imageFile(id).existsSync(), isTrue);
+    });
+
+    appTest('匯出或匯入進行中：不能登出', (tester) async {
+      final store = await pumpApp(tester, signedIn: true, diaries: [diary('我的日記')]);
+      final service = ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false)
+          .read(exportServiceProvider);
+      expect(service.begin('正在匯出，請勿關閉 App'), isTrue);
+      await signOutTapped(tester);
+      expect(find.text('正在匯出或匯入，請等它完成再登出'), findsOneWidget);
+      service.end();
+      expect(await titles(tester, store), ['我的日記']);
+      await tester.pump(const Duration(seconds: 5));
+    });
+
+    appTest('雲端同步沒開：警告會刪除全部；取消不刪，「先去匯出」打開匯出頁，「刪除並登出」才刪；這支手機的設定留著', (tester) async {
+      final store = await pumpApp(tester,
+          signedIn: true, diaries: [diary('只在手機上')], settings: {Keys.theme: 'dark', Keys.weekStart: 'sunday'});
+      await signOutTapped(tester);
+      expect(find.text('這支手機的日記沒有同步到雲端。登出會刪除手機上的全部資料，沒有匯出備份就救不回來。'), findsOneWidget);
+      await tapAndWait(tester, find.text('取消'));
+      expect(await titles(tester, store), ['只在手機上']);
+
+      await signOutTapped(tester);
+      await tapAndWait(tester, find.text('先去匯出'));
+      expect(find.text('匯入/匯出'), findsOneWidget);
+      expect(await titles(tester, store), ['只在手機上']);
+      expect(authOf(tester).user, isNotNull);
+
+      await signOutTapped(tester);
+      await tapAndWait(tester, find.text('刪除並登出'));
+      expect(await titles(tester, store), isEmpty);
+      expect(authOf(tester).user, isNull);
+      expect(find.text('設定名字'), findsOneWidget);
+      expect(await setting(tester, store, Keys.theme), 'dark');
+      expect(await setting(tester, store, Keys.weekStart), 'sunday');
+      await tester.pump(const Duration(seconds: 6));
+    });
+  });
 
   appTest('登出所有裝置 is not offered while the sign-in has expired: it needs a pass that works', (tester) async {
     // No pass on the phone, and a backend to get one from: 「登入已過期」.
@@ -1461,6 +1756,18 @@ void appTest(String description, Future<void> Function(WidgetTester tester) body
     await tester.pump(const Duration(milliseconds: 10));
     await tester.runAsync(store.db.close);
   });
+}
+
+/// Taps [finder], then gives the work it starts turns until no dialog shows a spinner (pumpAndSettle would
+/// wait on the spinner for ever), then settles.
+Future<void> tapAndWait(WidgetTester tester, Finder finder) async {
+  await tester.tap(finder);
+  for (var i = 0; i < 400; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await tester.pump(const Duration(milliseconds: 50));
+    if (i > 5 && find.byType(CircularProgressIndicator).evaluate().isEmpty) break;
+  }
+  await settle(tester);
 }
 
 /// Pumps frames while letting real async work (the database) finish.

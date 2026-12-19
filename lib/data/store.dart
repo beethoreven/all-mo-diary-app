@@ -18,6 +18,13 @@ abstract final class Keys {
   static const userName = 'user_name';
   static const weekStart = 'week_start'; // 'monday' (default) | 'sunday'
   static const theme = 'theme'; // 'system' (default) | 'light' | 'dark'
+
+  /// Whose the diaries on this phone are: the Google account (sub) that first signed in with them here, and
+  /// its e-mail for telling the user. Another account can't sign in until they are deleted, by signing out
+  /// with this one (AuthService.signIn, services/account_wipe.dart). In the database, so they go with the
+  /// diaries into Android's backup and come back with them.
+  static const dataOwner = 'data_owner';
+  static const dataOwnerEmail = 'data_owner_email';
 }
 
 /// A user-facing reason a save was refused.
@@ -254,6 +261,67 @@ class Store {
       'videos_cloud_only': videos.where((r) => !r.hasLocal).length,
       'drafts': (await db.select(db.drafts).get()).length,
     };
+  }
+
+  // ── Signing out ────────────────────────────────────────────
+
+  /// What this phone has written that the cloud doesn't have yet: live diaries changed since they last went
+  /// up, and every draft (drafts never sync). Deleted ones aren't counted: what would be lost is a deletion,
+  /// not something written.
+  Future<({int diaries, int drafts})> notSentToCloud() async {
+    final r = await db.customSelect(
+      'SELECT (SELECT COUNT(*) FROM diaries WHERE deleted = 0 AND dirty = 1) AS diaries, '
+      '(SELECT COUNT(*) FROM drafts) AS drafts',
+    ).getSingle();
+    return (diaries: r.read<int>('diaries'), drafts: r.read<int>('drafts'));
+  }
+
+  /// The images and videos that would be lost with the phone's own files, for signing out: those a diary
+  /// or a draft uses, and those whose diary went to the cloud as text while they never went up themselves
+  /// (kept for another phone's version, see [cleanupMedia]). The cloud isn't asked: a file that is still the
+  /// phone's own wasn't given up, so the cloud's copy was never found to be this one.
+  Future<List<(String id, MediaKind kind)>> ownMediaToKeep() async {
+    final used = await mediaInUse();
+    final synced = await syncedMedia();
+    final rows = {for (final r in await mediaRows()) r.id: r};
+    return [
+      for (final kind in MediaKind.values)
+        for (final (id, _) in await _mediaIn(_dir(kind), kind))
+          if (used.containsKey(id) || synced.containsKey(id) && rows[id]?.cloudFileId == null) (id, kind),
+    ];
+  }
+
+  /// The images and videos a diary or a draft uses that are on the phone only as a cached copy. The cloud is
+  /// to have them; whether it does has to be asked (SyncEngine.beforeSignOut).
+  Future<List<(String id, MediaKind kind)>> cachedMediaInUse() async {
+    final used = await mediaInUse();
+    return [
+      for (final kind in MediaKind.values)
+        for (final (id, _) in await _mediaIn(_cacheDir(kind), kind))
+          if (used.containsKey(id) && !await mediaFile(id, kind).exists()) (id, kind),
+    ];
+  }
+
+  /// Deletes every diary (deleted ones too), draft and media record, and every setting but [keep], in one
+  /// transaction. Signing out only (services/account_wipe.dart), and only once nothing can sync any more.
+  ///
+  /// ★ Rows are taken out, not marked deleted ([delete] leaves a mark that a sync would carry to the cloud).
+  ///   Through drift's own delete, so that what watches the tables hears of it: the gate goes back to the
+  ///   first-launch page.
+  Future<void> deleteAllLocalData({required Set<String> keep}) => db.transaction(() async {
+        await db.delete(db.drafts).go();
+        await db.delete(db.diaries).go();
+        await db.delete(db.media).go();
+        await db.delete(db.syncedMedia).go();
+        await (db.delete(db.settings)..where((t) => t.key.isNotIn(keep))).go();
+      });
+
+  /// The phone's own images and videos and the cached ones, with whatever work under way left there (`.part`
+  /// files). Throws when one can't be deleted.
+  Future<void> deleteAllLocalFiles() async {
+    for (final dir in [imagesDir, videosDir, cacheDir, videoCacheDir]) {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    }
   }
 
   // ── Sync (lib/services/sync_engine.dart) ──────────────────

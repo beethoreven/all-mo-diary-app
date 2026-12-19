@@ -16,7 +16,19 @@ class FakeCloud implements CloudStore {
   /// 下載永遠不回應(模擬網路卡住)。
   bool hangDownloads = false;
 
+  /// Every request the app made, answered or not.
+  int calls = 0;
+
+  /// Everything the cloud holds as it is now, to compare with later: each file's name, folder, content and
+  /// properties, and whether it is in the trash.
+  Map<String, String> get snapshot => {
+        for (final e in files.entries)
+          e.key: '${e.value.name}|${e.value.folder}|${md5.convert(e.value.bytes)}|${e.value.props}|'
+              '${trashed.contains(e.key) || trashedFolders.contains(e.value.folder)}',
+      };
+
   void _check() {
+    calls++;
     if (offline) throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
   }
 
@@ -297,4 +309,21 @@ class FakeGoogle extends GoogleSignInPlatform with MockPlatformInterfaceMixin {
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
+}
+
+/// Google that signs in as [next] when 登入 is tapped (no ID token: no backend in these tests), grants Drive,
+/// and counts its sign-outs (dropping the account it keeps for the account picker).
+class SigningGoogle extends FakeGoogle {
+  SigningGoogle(this.next);
+
+  ({String sub, String email}) next;
+  int signOuts = 0;
+
+  @override
+  Future<AuthenticationResults> authenticate(AuthenticateParameters params) async => AuthenticationResults(
+      user: GoogleSignInUserData(email: next.email, id: next.sub, displayName: '小明'),
+      authenticationTokens: const AuthenticationTokenData(idToken: null));
+
+  @override
+  Future<void> signOut(SignOutParams params) async => signOuts++;
 }

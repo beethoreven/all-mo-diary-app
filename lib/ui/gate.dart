@@ -155,6 +155,8 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     if (!settings.hasValue) return const Scaffold(body: SizedBox.shrink());
     final s = settings.value!;
     AppLog.userName = s.userName;
+    // ★ Signing out is deleting: nothing to do meanwhile, and the first-launch page only once it is over.
+    if (ref.watch(signingOutProvider)) return const _SigningOutPage();
     // First launch: set a name, import, or restore from the cloud (an import or restore that is
     // still running keeps this page even once the name has come back).
     if (s.userName == null || _firstRunBusy) {
@@ -169,6 +171,25 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     if (!_started) WidgetsBinding.instance.addPostFrameCallback((_) => _onMainScreen());
     return const MainShell();
   }
+}
+
+/// Shown while a sign-out deletes this phone's data (AccountWipe): nothing can be opened or started.
+class _SigningOutPage extends StatelessWidget {
+  const _SigningOutPage();
+
+  @override
+  Widget build(BuildContext context) => const PopScope(
+        canPop: false,
+        child: Scaffold(
+          body: Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 16),
+              Text('正在登出並刪除手機上的資料，請勿關閉 App'),
+            ]),
+          ),
+        ),
+      );
 }
 
 /// This version is below the minimum set in the admin console: explain why and link to the update.

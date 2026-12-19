@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import '../core/log.dart';
 import '../data/store.dart';
 import '../domain/diary.dart';
+import '../services/account_wipe.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/daily_check.dart';
@@ -99,12 +100,18 @@ final workNoticeProvider = Provider<WorkNotice>((ref) => WorkNotice());
 /// can put a stream of their own here.
 final wifiArrivedProvider = Provider<Stream<void>>((ref) => Network.wifiArrived);
 
+/// The user's Drive, for the sync. Its own provider so tests can put a fake cloud under the real engine.
+final syncCloudProvider = Provider<CloudStore Function({required bool interactive})>((ref) {
+  final auth = ref.watch(authServiceProvider);
+  return ({required interactive}) => GoogleDriveStore(auth, interactive: interactive);
+});
+
 final syncEngineProvider = Provider<SyncEngine>((ref) {
   final auth = ref.watch(authServiceProvider);
   final engine = SyncEngine(
     store: ref.watch(storeProvider),
     auth: auth,
-    cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
+    cloud: ref.watch(syncCloudProvider),
     onWifi: Network.onWifi,
     onLongWork: (text) => ref.read(workNoticeProvider).say(WorkNotice.sync, text),
     inFront: () => switch (WidgetsBinding.instance.lifecycleState) {
@@ -120,6 +127,31 @@ final syncEngineProvider = Provider<SyncEngine>((ref) {
   ref.onDispose(wifi.cancel);
   ref.onDispose(engine.dispose);
   return engine;
+});
+
+/// Signing out with the sign-in valid: out first, then this phone's data deleted (account_wipe.dart).
+final accountWipeProvider = Provider<AccountWipe>((ref) {
+  final store = ref.watch(storeProvider);
+  return AccountWipe(
+    store: store,
+    auth: ref.watch(authServiceProvider),
+    sync: ref.watch(syncEngineProvider),
+    export: ref.watch(exportServiceProvider),
+    noBackupDir: ref.watch(diagnosticsProvider).noBackupDir,
+    updateRequired: () async {
+      final min = await store.getSetting(CheckKeys.forceMin);
+      return min != null && DailyCheckService.compareVersions(ref.read(appVersionProvider), min) < 0;
+    },
+  );
+});
+
+/// A sign-out is deleting this phone's data: the app shows nothing else meanwhile (ui/gate.dart).
+final signingOutProvider = Provider<bool>((ref) {
+  final running = ref.watch(accountWipeProvider).running;
+  void listener() => ref.invalidateSelf();
+  running.addListener(listener);
+  ref.onDispose(() => running.removeListener(listener));
+  return running.value;
 });
 
 final exportServiceProvider = Provider<ExportService>((ref) {
@@ -152,7 +184,10 @@ final syncStateProvider = Provider<SyncState>((ref) {
 ///   credential and must not travel to another phone with the cloud backup or a device transfer.
 ///   Versions up to 2.3.2 kept it in the settings table; it is moved out when first read (written to the
 ///   file first, then removed from the table), so an update doesn't sign anyone out.
-class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce {
+///
+/// Also whose the diaries are ([DataOwners]): Keys.dataOwner, or when not noted yet (2.4.0 and before),
+/// the account the cloud sync is bound to.
+class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce, DataOwners {
   /// [passDir] is for tests; the app asks Android for its no-backup folder.
   StoreAuthStorage(this.store, {this._passDir});
 
@@ -164,6 +199,32 @@ class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce {
   static const fileName = 'auth_pass.json';
 
   Future<File> _file() async => File(p.join(_passDir ?? await PlatformInfo.noBackupDir(), fileName));
+
+  @override
+  Future<({String sub, String? email})?> dataOwner() async {
+    final noted = await store.getSetting(Keys.dataOwner);
+    if (noted != null) return (sub: noted, email: await store.getSetting(Keys.dataOwnerEmail));
+    final synced = await store.getSetting(SyncKeys.account);
+    return synced == null ? null : (sub: synced, email: null);
+  }
+
+  /// Notes [user] as the owner when there is none noted, and keeps the e-mail up to date. An owner known
+  /// only from the sync is replaced: an older version left that, and the account signed in is what that
+  /// version went by (the sync itself refuses another account's Drive).
+  @override
+  Future<void> claimData(SignedInUser user) => store.db.transaction(() async {
+        final noted = await store.getSetting(Keys.dataOwner);
+        if (noted != null && noted != user.sub) {
+          AppLog.warn('auth.data_owner_kept');
+          return;
+        }
+        if (noted == null) AppLog.info('auth.data_owner_noted');
+        await store.setSetting(Keys.dataOwner, user.sub);
+        await store.setSetting(Keys.dataOwnerEmail, user.email);
+      });
+
+  @override
+  Future<bool> wipePending() async => await store.getSetting(SyncKeys.wipePending) != null;
 
   @override
   Future<String?> read(String key) async {

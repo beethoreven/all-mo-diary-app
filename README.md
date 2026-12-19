@@ -70,6 +70,8 @@ App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 �
 
 使用者按「登入」後，App 記住是哪個帳號，並用 Google 的 ID Token 跟後端換一張 App 自己的通行證存在手機上。之後打開 App 直接是登入狀態，不靠 Google 的靜默登入決定有沒有登入；只有按「登出」才登出。通行證失效時，雲端硬碟照常能用，只有用到後端的功能要再按一次登入。
 
+手機上的資料屬於第一個在這支手機登入的帳號，換別的帳號登入會被擋下。按「登出」時，App 先登出、停下同步，再刪掉手機上的資料（`lib/services/account_wipe.dart`）；雲端硬碟裡的不動，同一個帳號再登入可以從雲端取回。刪除前會先同步並說明哪些資料只在這支手機上；登入已過期時只登出、不刪除。
+
 ### 圖片與影片
 
 - 圖片從相簿選進來時轉正、去掉 EXIF（包含拍攝地點），縮到畫面高度的 1/3。
@@ -233,6 +235,8 @@ When each is checked is in one place, `lib/services/housekeeping.dart` (except i
 ### Sign-In Survives Closing the App
 
 When the user taps "登入" (sign in), the app remembers the account and trades Google's ID token for the app's own pass, kept on the phone. Opening the app later starts signed in; Google's silent sign-in never decides whether the user is signed in, and only "登出" (sign out) signs out. If the pass expires, Drive keeps working; only the backend features ask for another tap on sign-in.
+
+The data on the phone belongs to the first account that signed in on it; signing in with another account is refused. "登出" (sign out) signs out and stops the sync first, then deletes the phone's data (`lib/services/account_wipe.dart`); the user's Drive is left alone, and signing in with the same account brings everything back from the cloud. Before deleting, the app syncs once and says what exists only on this phone; with an expired sign-in it only signs out and deletes nothing.
 
 ### Images and Videos
 
