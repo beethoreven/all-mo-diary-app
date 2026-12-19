@@ -7,7 +7,6 @@ import 'package:google_sign_in_platform_interface/google_sign_in_platform_interf
 import '../core/env.dart';
 import '../core/log.dart';
 import '../core/time.dart';
-import 'api_client.dart' show ApiError;
 
 /// Drive scopes, asked for only when a cloud feature needs them (as the privacy policy promises).
 abstract final class DriveScopes {
@@ -34,6 +33,17 @@ class NotSignedIn implements Exception {
 
   @override
   String toString() => '請先用 Google 帳號登入';
+}
+
+/// The backend refused the Google ID token it was given for a pass ([AuthService.exchange]). [code] is the
+/// backend's: `signed_out_everywhere` when the token was issued before the account was signed out of all
+/// devices (Google handed back the sign-in it had kept).
+class SessionRefused extends NotSignedIn {
+  const SessionRefused([this.code]);
+
+  final String? code;
+
+  static const signedOutEverywhere = 'signed_out_everywhere';
 }
 
 class DriveNotAuthorized implements Exception {
@@ -195,7 +205,17 @@ class AuthService extends ChangeNotifier {
     AppLog.info('auth.signed_in');
     try {
       await _exchange();
+    } on SessionRefused {
+      // Google gave a sign-in it had kept, from before 登出所有裝置: without forgetting it, the next tap
+      // would get the same one again. The user is told and taps 登入 once more.
+      try {
+        await _signIn.signOut();
+      } catch (e) {
+        AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
+      }
+      rethrow;
     } catch (e) {
+      // The backend can't be reached, say: signed in all the same, the pass is got when it is needed.
       AppLog.warn('auth.exchange_failed', {'type': e.runtimeType.toString()});
     }
     return user;
@@ -259,18 +279,17 @@ class AuthService extends ChangeNotifier {
     final ({String token, int expiresAt}) result;
     try {
       result = await fn(idToken);
-    } on ApiError catch (e) {
-      if (e.status != 401) rethrow;
+    } on SessionRefused catch (e) {
       // The backend refuses this sign-in's ID token (登出所有裝置 on some phone after it was issued): it is
       // no use any more. The screen turns to 「登入已過期」, rather than showing signed in while every request
-      // fails.
+      // fails. Still a NotSignedIn to whoever asked for a pass.
       if (_idToken == idToken) {
         _idToken = null;
         _idTokenExpiry = null;
       }
-      AppLog.warn('auth.id_token_refused');
+      AppLog.warn('auth.id_token_refused', {'code': e.code});
       notifyListeners();
-      throw const NotSignedIn();
+      rethrow;
     }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');

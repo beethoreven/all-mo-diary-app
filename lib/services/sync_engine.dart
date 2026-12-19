@@ -47,6 +47,11 @@ abstract final class SyncKeys {
 
   /// The Taiwan day the cloud's images and videos were last compared with the diaries (_reconcile).
   static const reconciledDay = 'sync_reconciled_day';
+
+  /// The user put the app's Drive folder in the trash: the id of that folder, or of a file found in the
+  /// trash with it. The notice stays until that one is out of the trash (the folder taken out) or gone (the
+  /// trash emptied); a pass that succeeds into a new folder says nothing about the old one.
+  static const folderTrashed = 'sync_folder_trashed';
 }
 
 enum SyncState { idle, running, ok, error }
@@ -411,6 +416,7 @@ class SyncEngine extends ChangeNotifier {
     // Another account's Drive: forget where images and videos were stored there; they upload again.
     if (previous != user.sub) {
       _folders.clear();
+      await store.setSetting(SyncKeys.folderTrashed, null);
       await store.forgetMediaCloud();
       await store.forgetSynced();
       await store.setSetting(SyncKeys.reconciledDay, null);
@@ -461,6 +467,7 @@ class SyncEngine extends ChangeNotifier {
     _held = true;
     _cloudMoved = false;
     _askedMeanwhile = false;
+    _inTrash.clear();
     try {
       final diaries = await diariesOn, media = await mediaOn;
       final user = auth.user;
@@ -488,6 +495,7 @@ class SyncEngine extends ChangeNotifier {
           // Whatever stops the diaries or the uploads (a full Drive, say) must not keep these from ending.
           await _endCached();
         }
+        await _lookAtTrashedFolder(cloud);
         if (media) await _syncMedia(cloud, free: !await _switchingOff());
         if (known.all || !diaries) await _reconcile(cloud, known, media: media, now: interactive);
         state = SyncState.ok;
@@ -982,12 +990,18 @@ class SyncEngine extends ChangeNotifier {
     return true;
   }
 
-  /// Uploads [file] into its folder. When the folder turns out to be gone (deleted for good, or in the trash,
-  /// which takes what is put into it along) since it was looked up, it is looked up (and made) again and the
-  /// file goes there, once, in this same pass.
+  /// Uploads [file] into its folder.
+  ///
+  /// - The folder deleted for good since it was looked up: looked up (and made) again, and the file goes
+  ///   there, once, in this same pass. There is nothing left to take back then.
+  /// - The folder in the trash (what is put into it goes there too): the pass stops and the user is told to
+  ///   take it out, since the images and videos are only there now. No new folder in this pass: whether to
+  ///   take it back is theirs. The next pass looks the folder up again, as all-know-note does.
   Future<CloudFile> _uploadInto(CloudStore cloud, MediaKind kind, String name, File file) async {
     final path = folderOf(kind), key = path.join('/');
     for (var again = false;; again = true) {
+      // Found in the trash by an upload alongside: none goes into a new folder in this pass.
+      if (_inTrash.contains(key)) throw const CloudError('folder_trashed', _folderTrashed);
       final folder = await _folder(cloud, path);
       // Forgotten only while it is still the one looked up: an upload alongside may have found the new one.
       void forget() {
@@ -1006,18 +1020,41 @@ class SyncEngine extends ChangeNotifier {
       }
       if (!uploaded.trashed) return uploaded;
       forget();
-      AppLog.warn('sync.folder_trashed', {'again': again});
+      _inTrash.add(key);
+      AppLog.warn('sync.folder_trashed');
+      // Told until the user takes the folder out or empties the trash: only they decide about what is in it.
+      // The folder itself is what is asked about later: the copy that showed it is deleted just below.
+      await store.setSetting(SyncKeys.folderTrashed, folder);
       // The copy that went into the trash with the folder: just made here, and no one else's.
       try {
         await cloud.delete(uploaded.id);
       } on CloudError catch (e) {
         if (e.kind == 'network') rethrow;
       }
-      if (again) throw const CloudError('folder_trashed', _folderTrashed);
+      throw const CloudError('folder_trashed', _folderTrashed);
     }
   }
 
-  static const _folderTrashed = '雲端硬碟的「全心日記」資料夾在垃圾桶裡，之前上傳的圖片與影片只剩那裡的一份。請到雲端硬碟的垃圾桶把它還原';
+  /// The folders (by path) an upload of this pass found in the trash.
+  final Set<String> _inTrash = {};
+
+  static const _folderTrashed = '雲端硬碟的「全心日記」資料夾在垃圾桶裡，圖片與影片只剩那裡的一份。請到雲端硬碟的垃圾桶把它還原';
+
+  /// What the settings page says while [SyncKeys.folderTrashed] is set.
+  static const folderTrashedNotice = _folderTrashed;
+
+  /// Asks about what showed the folder in the trash: out of the trash, or gone with an emptied trash, and
+  /// the notice goes. Not reachable now: it stays for a later pass.
+  Future<void> _lookAtTrashedFolder(CloudStore cloud) async {
+    final id = await store.getSetting(SyncKeys.folderTrashed);
+    if (id == null) return;
+    try {
+      final now = await cloud.metadata(id);
+      if (now == null || !now.trashed) await store.setSetting(SyncKeys.folderTrashed, null);
+    } on CloudError catch (e) {
+      if (e.kind == 'network') rethrow;
+    }
+  }
 
   /// Frees a file that the table says is in the cloud. false when the cloud doesn't have it any more;
   /// then it uploads again.
@@ -1140,7 +1177,10 @@ class SyncEngine extends ChangeNotifier {
       final row = await store.mediaRow(id);
       final here = await store.mediaFile(id, kind).exists() || await store.cachedMediaFile(id, kind).exists();
       // Still in the trash, because its folder is: only the user can take that out.
-      if (trashed.containsKey(id) && !(media && here)) folderTrashed = true;
+      if (trashed[id] case final f? when !(media && here)) {
+        folderTrashed = true;
+        await store.setSetting(SyncKeys.folderTrashed, f.id);
+      }
       if (!media || !here || row != null && row.cloudFileId == null && row.hasLocal) continue;
       await change(() async {
         // Asked by its id: a list may leave out what went up a moment ago.

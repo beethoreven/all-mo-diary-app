@@ -146,6 +146,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         Padding(padding: const EdgeInsets.fromLTRB(16, 20, 16, 8), child: Text(title, style: weight(t.titleSmall!, 600)));
     final lastLine = syncState == SyncState.running
         ? '正在同步，請勿關閉 App'
+        : raw[SyncKeys.folderTrashed] != null
+            ? SyncEngine.folderTrashedNotice
         : raw[SyncKeys.lastError] != null
             ? '上次同步沒有成功：${raw[SyncKeys.lastError]}'
             : '最後同步：${_time(raw[SyncKeys.lastOk])}';

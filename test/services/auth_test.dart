@@ -10,6 +10,7 @@ import 'package:http/testing.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/state/providers.dart';
+import 'package:allmodiary/ui/shell.dart' show signInMessage;
 import 'package:drift/native.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -44,8 +45,12 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
   @override
   bool supportsAuthenticate() => true;
 
+  /// What the account picker answers (null: no test picks an account).
+  AuthenticationResults? picked;
+
   @override
-  Future<AuthenticationResults> authenticate(AuthenticateParameters params) => throw UnimplementedError();
+  Future<AuthenticationResults> authenticate(AuthenticateParameters params) async =>
+      picked ?? (throw UnimplementedError());
 
   @override
   bool authorizationRequiresUserInteraction() => false;
@@ -68,8 +73,10 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
   @override
   Future<void> clearAuthorizationToken(ClearAuthorizationTokenParams params) async {}
 
+  int signOuts = 0;
+
   @override
-  Future<void> signOut(SignOutParams params) async {}
+  Future<void> signOut(SignOutParams params) async => signOuts++;
 
   @override
   Future<void> disconnect(DisconnectParams params) async {}
@@ -460,7 +467,7 @@ void main() {
         return http.Response('{"code":"invalid_token","error":"x"}', 401);
       }),
     )..auth = auth;
-    auth.exchange = api.createSession;
+    auth.exchange = sessionExchange(api);
     var told = 0;
     auth.addListener(() => told++);
     await expectLater(api.feedback({'id': 'f1'}), throwsA(isA<NotSignedIn>()));
@@ -469,6 +476,58 @@ void main() {
     final before = asked.length;
     await expectLater(api.feedback({'id': 'f2'}), throwsA(isA<NotSignedIn>()));
     expect(asked.length, before, reason: 'nothing more is sent with what the backend refused');
+  });
+
+  group('按登入時換通行證', () {
+    late Store store;
+    setUp(() {
+      store = Store(AppDb(NativeDatabase.memory()), imagesDir: Directory('${noBackup.path}_files'));
+      platform.picked = const AuthenticationResults(
+        user: GoogleSignInUserData(email: 'me@example.com', id: 'u1'),
+        authenticationTokens: AuthenticationTokenData(idToken: 'google-id-token'),
+      );
+    });
+    tearDown(() => store.db.close());
+
+    /// The service as the app makes it (createAuthService), its backend answering with [answer].
+    AuthService withBackend(Future<http.Response> Function() answer) => createAuthService(store,
+        api: ApiClient(baseUrl: 'https://backend.test/all-mo-diary', client: MockClient((_) => answer())),
+        noBackupDir: noBackup.path);
+
+    Future<Object?> signInError(AuthService auth) async {
+      try {
+        await auth.signIn();
+        return null;
+      } catch (e) {
+        return e;
+      }
+    }
+
+    test('登出所有裝置之後,Google 給的是之前的登入資料(後端拒絕):不是已登入,清掉 Google 的登入快取,下次才拿得到新的', () async {
+      final auth = withBackend(() async =>
+          http.Response('{"code":"signed_out_everywhere","error":"x"}', 401, headers: {'content-type': 'application/json'}));
+      final error = await signInError(auth);
+      expect(error, isA<SessionRefused>().having((e) => e.code, 'code', SessionRefused.signedOutEverywhere));
+      expect(error, isA<NotSignedIn>(), reason: 'not 「已登入」');
+      expect(auth.state, isNot(AuthState.signedIn));
+      expect(signInMessage(error!), '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。');
+      expect(platform.signOuts, 1);
+    });
+
+    test('其他 401:同樣不是已登入', () async {
+      final auth = withBackend(() async => http.Response('{"code":"invalid_token","error":"x"}', 401));
+      final error = await signInError(auth);
+      expect(error, isA<NotSignedIn>());
+      expect(auth.state, isNot(AuthState.signedIn));
+      expect(signInMessage(error!), '登入沒有成功，請稍後再試');
+    });
+
+    test('連不上後端:照舊算登入成功,之後要用時再換', () async {
+      final auth = withBackend(() async => throw const SocketException('offline'));
+      expect(await signInError(auth), isNull);
+      expect(auth.state, AuthState.signedIn);
+      expect(platform.signOuts, 0);
+    });
   });
 
   test('401 拒絕的就是手上這張:丟掉', () async {

@@ -257,12 +257,23 @@ class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce {
   }
 }
 
+/// Trades a Google ID token for the app pass with [client]. The backend refusing the token (401) is a
+/// [SessionRefused], carrying the backend's code.
+SessionExchange sessionExchange(ApiClient client) => (idToken) async {
+      try {
+        return await client.createSession(idToken);
+      } on ApiError catch (e) {
+        if (e.status == 401) throw SessionRefused(e.code);
+        rethrow;
+      }
+    };
+
 /// Wires the auth service to the backend exchange (none when the backend address isn't set), and clears
 /// the account's unsent feedback on signing out. [noBackupDir] is for tests.
 AuthService createAuthService(Store store, {ApiClient? api, String? noBackupDir}) {
   final client = api ?? ApiClient();
   return AuthService(StoreAuthStorage(store, passDir: noBackupDir))
-    ..exchange = client.configured ? client.createSession : null
+    ..exchange = client.configured ? sessionExchange(client) : null
     ..onSignedOut = () async => FeedbackService.dropQueue(noBackupDir ?? await PlatformInfo.noBackupDir());
 }
 

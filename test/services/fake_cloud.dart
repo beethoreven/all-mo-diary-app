@@ -199,12 +199,20 @@ class FakeCloud implements CloudStore {
     await beforeAnswer?.call(fileId);
     final refusal = refuses[fileId];
     if (refusal != null) throw CloudError(refusal, '問不到這個檔案');
+    // A folder is asked about like a file; one deleted for good (the trash emptied) is not found.
+    if (folders.contains(fileId) && !goneFolders.contains(fileId)) {
+      return CloudFile(id: fileId, name: fileId.split('/').last, trashed: trashedFolders.contains(fileId));
+    }
     return files.containsKey(fileId) ? _told(fileId) : null;
   }
+
+  /// Looking a file up by its name waits for this (when set).
+  Future<void> Function(String name)? beforeFind;
 
   @override
   Future<CloudFile?> findByName(String name) async {
     _check();
+    await beforeFind?.call(name);
     for (final e in files.entries) {
       if (e.value.appData || e.value.name != name) continue;
       final found = _told(e.key);

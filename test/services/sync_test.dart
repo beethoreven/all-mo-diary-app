@@ -1382,18 +1382,91 @@ void main() {
     expect(await b.sync.resolveImage(id), isNotNull);
   });
 
-  test('uploaded into a folder that went to the trash meanwhile: it goes to a new one in the same pass', () async {
+  test('uploaded into a folder that went to the trash meanwhile: the user is told to take it out, no new folder is made', () async {
     final id = await addImage(a);
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
     await a.sync.setDiariesOn(true);
     cloud.beforeUpload = (_) async => cloud.trashedFolders.add('folder:全心日記/圖片');
     await a.sync.setMediaOn(true);
     cloud.beforeUpload = null;
-    // Looked up (and made) again, and uploaded there in the same pass; the copy in the trash is gone.
+    expect(a.sync.state, SyncState.error);
+    expect(a.sync.lastError, '雲端硬碟的「全心日記」資料夾在垃圾桶裡，圖片與影片只剩那裡的一份。請到雲端硬碟的垃圾桶把它還原');
+    expect(cloud.folders, isNot(contains('folder:全心日記/圖片 (new)')), reason: 'only the user decides');
+    // The copy that went into the trash with the folder was this pass's own: gone. The phone keeps its file.
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg'), isEmpty);
+    expect(a.files.map((f) => f.path), [a.store.imageFile(id).path]);
+  });
+
+  test('the folder put in the trash: the user is told until they take it out, a pass into a new folder or not', () async {
+    await oneImage();
+    const old = 'folder:全心日記/圖片';
+    cloud.trashedFolders.add(old);
+    final second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull);
+    await a.sync.syncNow(); // into a new folder this time, and it succeeds
     expect(a.sync.state, SyncState.ok);
-    expect(inFolder('$id.jpg', ['全心日記', '圖片 (new)']), isTrue);
-    expect(inFolder('$id.jpg', ['全心日記', '圖片']), isFalse);
-    expect(a.files, isEmpty);
+    expect(inFolder('$second.jpg', ['全心日記', '圖片 (new)']), isTrue);
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull, reason: 'the old folder is still in the trash');
+    cloud.refuses[old] = 'network';
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull, reason: 'no answer is no news');
+    cloud.refuses.clear();
+    cloud.trashedFolders.remove(old); // the user took it out
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNull);
+  });
+
+  test('the folder in the trash, then the trash emptied: the notice goes', () async {
+    await oneImage();
+    const old = 'folder:全心日記/圖片';
+    cloud.trashedFolders.add(old);
+    final second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull);
+    cloud.goneFolders.add(old); // emptied by the user
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNull);
+  });
+
+  test('the folder put in the trash between passes: the next upload stops there, however many go up at once', () async {
+    await oneImage();
+    cloud.trashedFolders.add('folder:全心日記/圖片');
+    final more = <String>[];
+    for (var i = 0; i < SyncEngine.imageUploadsAtOnce + 2; i++) {
+      more.add(await addImage(a));
+      await a.store.save(DiaryInput(day: day.addDays(i + 1), title: '$i', body: bodyWithImage(more.last)));
+    }
+    // The uploads alongside the first come to their folder only after it found the folder in the trash.
+    String? first;
+    final answered = <String>{};
+    cloud.beforeUploadAnswer = (name) async => answered.add(name);
+    cloud.beforeFind = (name) async {
+      if ((first ??= name) == name) return;
+      for (var i = 0; i < 2000 && !(answered.contains(first) && !cloud.files.values.any((f) => f.name == first)); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+    };
+    await a.sync.syncNow();
+    cloud.beforeFind = cloud.beforeUploadAnswer = null;
+    expect(a.sync.state, SyncState.error);
+    expect(a.sync.lastError, contains('垃圾桶'));
+    expect(cloud.folders, isNot(contains('folder:全心日記/圖片 (new)')));
+    for (final id in more) {
+      expect(cloud.files.values.where((f) => f.name == '$id.jpg'), isEmpty, reason: 'nothing left in the trash');
+      expect(await a.store.imageFile(id).exists(), isTrue);
+    }
+
+    // As in all-know-note: the pass after that looks the folder up again, and Drive makes a new one.
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(inFolder('${more.first}.jpg', ['全心日記', '圖片 (new)']), isTrue);
+    // The first image is still only in the trash: comparing with the diaries tells the user again.
+    await a.sync.syncNow(interactive: true);
+    expect(a.sync.lastError, contains('垃圾桶'));
   });
 
   test('the id in the table is old but the folder has the file: it shows, and the new id is kept', () async {
@@ -1834,6 +1907,10 @@ void main() {
     cloud.trashedFolders.add('folder:全心日記/圖片');
     await reconcile(a);
     expect(a.sync.lastError, contains('垃圾桶'));
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull, reason: 'told until it is out of the trash');
+    cloud.trashedFolders.clear();
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(SyncKeys.folderTrashed), isNull);
   });
 
   test('replaced before it ever went up, while another phone kept the version that has it: it isn\'t lost', () async {
