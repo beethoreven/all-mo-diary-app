@@ -37,6 +37,12 @@ void main() {
   /// The requests that arrived.
   final asked = <HttpRequest>[];
 
+  /// The phone's end of the connection each request came on.
+  final ports = <int>[];
+
+  /// Completes once the phone closed the request that never got an answer.
+  var hungUp = Completer<void>();
+
   /// What Drive has, by id, as it would answer with every field.
   const files = {
     'old': {'id': 'old', 'name': 'a.jpg', 'size': '3', 'md5Checksum': 'abc', 'trashed': true},
@@ -90,10 +96,39 @@ void main() {
     await auth.init();
     drive = GoogleDriveStore(auth, interactive: false);
     asked.clear();
+    ports.clear();
+    hungUp = Completer<void>();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       asked.add(request);
+      ports.add(request.connectionInfo!.remotePort);
       if (request.uri.path.startsWith('/upload/')) return takeUpload(request);
+      if (request.uri.pathSegments.last == 'hang') {
+        // Never answers; says when the phone has hung up.
+        final socket = await request.response.detachSocket(writeHeaders: false);
+        socket.listen(null, onError: (Object _) {}, onDone: () {
+          if (!hungUp.isCompleted) hungUp.complete();
+          socket.destroy();
+        });
+        return;
+      }
+      if (request.uri.pathSegments.last == 'needs-new-token' &&
+          request.headers.value(HttpHeaders.authorizationHeader) == 'Bearer drive') {
+        // The first token has expired.
+        request.response
+          ..statusCode = 401
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'error': {
+              'code': 401,
+              'message': 'x',
+              'errors': [
+                {'reason': 'authError'}
+              ]
+            }
+          }));
+        return request.response.close();
+      }
       final response = request.response..headers.contentType = ContentType.json;
       if (request.uri.path == '/drive/v3/files') {
         // Every file of that name, whatever the question says about the trash.
@@ -110,7 +145,7 @@ void main() {
         return response.close();
       }
       final id = request.uri.pathSegments.last;
-      final file = files[id];
+      final file = files[id == 'needs-new-token' ? 'kept' : id];
       if (file == null) {
         final status = id == 'broken' ? 500 : 404;
         response
@@ -167,6 +202,40 @@ void main() {
     expect(asked.map((r) => r.method).toSet(), {'GET'});
   });
 
+  test('one pass asks for its token once and keeps its connection; an expired token is replaced once', () async {
+    final google = _CountingGoogle();
+    GoogleSignInPlatform.instance = google;
+    for (final id in ['kept', 'trashed', 'old']) {
+      await local(() => drive.metadata(id));
+    }
+    expect(google.asked, 1);
+    expect(ports.toSet(), hasLength(1), reason: 'no new handshake per request');
+
+    expect((await local(() => drive.metadata('needs-new-token')))!.id, 'kept');
+    expect(google.cleared, ['drive']);
+    expect(google.asked, 2);
+    await local(() => drive.metadata('kept'));
+    expect(google.asked, 2, reason: 'the new token is kept too');
+    expect(asked.last.headers.value(HttpHeaders.authorizationHeader), 'Bearer drive-2');
+  });
+
+  test('a request given up on is stopped, not left to arrive later; the next one opens a new connection', () async {
+    drive.requestTimeout = const Duration(milliseconds: 300);
+    await local(() => drive.metadata('kept'));
+    await expectLater(local(() => drive.metadata('hang')), throwsA(isA<CloudError>()));
+    await hungUp.future.timeout(const Duration(seconds: 5));
+    await local(() => drive.metadata('kept'));
+    expect(ports.last, isNot(ports.first));
+  });
+
+  test('requests at the same time share the connections and the token', () async {
+    final google = _CountingGoogle();
+    GoogleSignInPlatform.instance = google;
+    final found = await local(() => Future.wait([for (final id in ['kept', 'trashed', 'old', 'kept']) drive.metadata(id)]));
+    expect([for (final f in found) f!.id], ['kept', 'trashed', 'old', 'kept']);
+    expect(google.asked, 1);
+  });
+
   test('a file Drive doesn\'t have is null; an error is an error, not "doesn\'t have"', () async {
     expect(await local(() => drive.metadata('never-there')), isNull);
     await expectLater(local(() => drive.metadata('broken')), throwsA(isA<CloudError>()));
@@ -189,6 +258,8 @@ void main() {
     // A folder that isn't there: the file can't be written, as on a full phone.
     await expectLater(local(() => drive.downloadToFile('kept', File('${dir.path}/none/a.jpg'))),
         throwsA(isA<FileSystemException>()));
+    // The phone's own error ends that request alone; the next one goes through.
+    expect((await local(() => drive.metadata('kept')))!.id, 'kept');
   });
 
   test('an unreachable Drive is an error too', () async {
@@ -198,4 +269,20 @@ void main() {
         HttpOverrides.runWithHttpOverrides(() => drive.metadata('kept'), _ToLocal(port)),
         throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
   });
+}
+
+/// Counts the access tokens asked for; after one is cleared, the system hands out another.
+class _CountingGoogle extends FakeGoogle {
+  int asked = 0;
+  final cleared = <String>[];
+
+  @override
+  Future<ClientAuthorizationTokenData?> clientAuthorizationTokensForScopes(
+      ClientAuthorizationTokensForScopesParameters params) async {
+    asked++;
+    return ClientAuthorizationTokenData(accessToken: cleared.isEmpty ? 'drive' : 'drive-${cleared.length + 1}');
+  }
+
+  @override
+  Future<void> clearAuthorizationToken(ClearAuthorizationTokenParams params) async => cleared.add(params.accessToken);
 }

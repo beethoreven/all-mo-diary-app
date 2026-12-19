@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android 11 auto-backup rules: only the diary database and settings (files/db/).
      Images are left out: auto-backup has a 25 MB cap and skips the whole backup when it is exceeded.
-     Images are protected by 「圖片存到雲端」 instead (they go to the user's own Drive). -->
+     Images are protected by 「圖片存到雲端」 instead (they go to the user's own Drive).
+     Not in the backup on purpose: the app pass (no_backup/auth_pass.json, StoreAuthStorage), a credential
+     that must not reach another phone; a restored phone knows the account and asks for one tap on 登入. -->
 <full-backup-content>
     <include domain="file" path="db/" />
 </full-backup-content>

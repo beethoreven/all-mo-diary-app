@@ -74,9 +74,16 @@ class Store {
       (await (db.select(db.settings)..where((t) => t.key.equals(key))).getSingleOrNull())?.value;
 
   /// Stores a setting; null deletes it.
-  Future<void> setSetting(String key, String? value) => value == null
-      ? deleteSetting(key)
-      : db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+  ///
+  /// The same value again isn't written: every write starts over whatever watches the settings (the
+  /// screens, the calendar), and the sync and the daily check note down a lot that rarely changes. Read
+  /// and written in one transaction, so a later call can't be skipped for an earlier one.
+  Future<void> setSetting(String key, String? value) => db.transaction(() async {
+        if (await getSetting(key) == value) return;
+        value == null
+            ? await deleteSetting(key)
+            : await db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+      });
 
   Future<void> deleteSetting(String key) => (db.delete(db.settings)..where((t) => t.key.equals(key))).go();
 
@@ -289,6 +296,9 @@ class Store {
             .getSingleOrNull();
         if (other != null) return Applied.dayTaken;
       }
+      // Newer wins: a change made here that hadn't gone up yet is replaced. Left in the log (never the text),
+      // so that a lost edit can be traced.
+      if (mine != null && mine.dirty) AppLog.warn('sync.unsent_replaced', {'deleted': remote.deleted});
       // toCompanion(false): a row object leaves its null columns out of the update, so a mood taken
       // away on the other phone would otherwise stay here.
       await db.into(db.diaries).insertOnConflictUpdate(remote.copyWith(dirty: false).toCompanion(false));

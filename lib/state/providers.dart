@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
+import '../core/log.dart';
 import '../data/store.dart';
 import '../domain/diary.dart';
 import '../services/api_client.dart';
@@ -18,6 +21,7 @@ import '../services/font_manager.dart';
 import '../services/housekeeping.dart';
 import '../services/image_service.dart';
 import '../services/network.dart';
+import '../services/platform.dart';
 import '../services/sync_engine.dart';
 import '../services/video_service.dart';
 import '../services/work_notice.dart';
@@ -103,6 +107,10 @@ final syncEngineProvider = Provider<SyncEngine>((ref) {
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
     onWifi: Network.onWifi,
     onLongWork: (text) => ref.read(workNoticeProvider).say(WorkNotice.sync, text),
+    inFront: () => switch (WidgetsBinding.instance.lifecycleState) {
+      null || AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+      _ => false,
+    },
   );
   // What was held back for Wi‑Fi goes up as soon as the phone is on it, not at the next pass
   // something else happens to start.
@@ -136,23 +144,126 @@ final syncStateProvider = Provider<SyncState>((ref) {
   return engine.state;
 });
 
-/// Keeps the sign-in in Store's settings table (files/db/, so Android auto-backup includes it).
-class StoreAuthStorage implements AuthStorage {
-  const StoreAuthStorage(this.store);
+/// Keeps the sign-in on the phone, so it lasts through closing and reopening the app.
+///
+/// - Which account: Store's settings table (files/db/, which Android's backup takes), so a phone restored
+///   from the backup knows the account and only asks for one tap on 登入 (「登入已過期」).
+/// - The app pass and its expiry: a file in noBackupFilesDir. ★ Not back in the database: it is a
+///   credential and must not travel to another phone with the cloud backup or a device transfer.
+///   Versions up to 2.3.2 kept it in the settings table; it is moved out when first read (written to the
+///   file first, then removed from the table), so an update doesn't sign anyone out.
+class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce {
+  /// [passDir] is for tests; the app asks Android for its no-backup folder.
+  StoreAuthStorage(this.store, {this._passDir});
 
   final Store store;
+  final String? _passDir;
+  Map<String, String>? _pass;
+
+  static const _passKeys = {AuthService.tokenKey, AuthService.tokenExpiryKey};
+  static const fileName = 'auth_pass.json';
+
+  Future<File> _file() async => File(p.join(_passDir ?? await PlatformInfo.noBackupDir(), fileName));
 
   @override
-  Future<String?> read(String key) => store.getSetting(key);
+  Future<String?> read(String key) async {
+    if (!_passKeys.contains(key)) return store.getSetting(key);
+    try {
+      return (await _load())[key];
+    } catch (e) {
+      // Not readable: the account stays signed in, as 「登入已過期」 at worst.
+      AppLog.warn('auth.pass_unreadable', {'type': e.runtimeType.toString()});
+      return null;
+    }
+  }
+
+  /// Pass writes one after another: each rewrites the whole file, and a refused pass can be dropped
+  /// while a renewed one is being kept.
+  Future<void> _writing = Future.value();
 
   @override
-  Future<void> write(String key, String? value) => store.setSetting(key, value);
+  Future<void> write(String key, String? value) => writeAll({key: value});
+
+  /// The pass and its expiry in one write of the file; anything else goes to the settings.
+  @override
+  Future<void> writeAll(Map<String, String?> values) async {
+    for (final e in values.entries) {
+      if (!_passKeys.contains(e.key)) await store.setSetting(e.key, e.value);
+    }
+    final pass = {for (final e in values.entries) if (_passKeys.contains(e.key)) e.key: e.value};
+    if (pass.isEmpty) return;
+    final run = _writing.then((_) => _writePass(pass));
+    _writing = run.catchError((Object _) {});
+    return run;
+  }
+
+  Future<void> _writePass(Map<String, String?> values) async {
+    final pass = {...await _load()};
+    for (final e in values.entries) {
+      final value = e.value;
+      value == null ? pass.remove(e.key) : pass[e.key] = value;
+    }
+    await _save(pass);
+    _pass = pass;
+  }
+
+  Future<Map<String, String>> _load() async {
+    final known = _pass;
+    if (known != null) return known;
+    var pass = <String, String>{};
+    final f = await _file();
+    if (await f.exists()) {
+      try {
+        final raw = jsonDecode(await f.readAsString()) as Map;
+        pass = {for (final e in raw.entries) if (e.key is String && e.value is String) e.key as String: e.value as String};
+      } catch (e) {
+        // A broken file says nothing; the sign-in shows as 「登入已過期」.
+        AppLog.warn('auth.pass_file_broken', {'type': e.runtimeType.toString()});
+      }
+    }
+    // Kept in the settings by 2.3.2 and before (which go into Android's backup): moved here once. Only a
+    // whole pass, and only when the file has none: what the file has is newer, and half a pass (the app
+    // closed while moving it) is worth nothing. Can go once no phone runs 2.3.2 or before.
+    final legacy = {for (final k in _passKeys) k: await store.getSetting(k)};
+    if (legacy.values.any((v) => v != null)) {
+      if (!pass.containsKey(AuthService.tokenKey) && legacy.values.every((v) => v != null)) {
+        pass = {for (final e in legacy.entries) e.key: e.value!};
+        await _save(pass);
+        AppLog.info('auth.pass_moved');
+      }
+      await store.db.transaction(() async {
+        for (final k in _passKeys) {
+          await store.setSetting(k, null);
+        }
+      });
+    }
+    return _pass = pass;
+  }
+
+  Future<void> _save(Map<String, String> pass) async {
+    final f = await _file();
+    if (pass.isEmpty) {
+      // With what a write cut short left behind: it may hold a pass too.
+      for (final gone in [f, File('${f.path}.tmp')]) {
+        if (await gone.exists()) await gone.delete();
+      }
+      return;
+    }
+    await f.parent.create(recursive: true);
+    // Whole or not at all: closing the app halfway through must not leave half a pass.
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode(pass), flush: true);
+    await tmp.rename(f.path);
+  }
 }
 
-/// Wires the auth service to the backend exchange (none when the backend address isn't set).
-AuthService createAuthService(Store store, {ApiClient? api}) {
+/// Wires the auth service to the backend exchange (none when the backend address isn't set), and clears
+/// the account's unsent feedback on signing out. [noBackupDir] is for tests.
+AuthService createAuthService(Store store, {ApiClient? api, String? noBackupDir}) {
   final client = api ?? ApiClient();
-  return AuthService(StoreAuthStorage(store))..exchange = client.configured ? client.createSession : null;
+  return AuthService(StoreAuthStorage(store, passDir: noBackupDir))
+    ..exchange = client.configured ? client.createSession : null
+    ..onSignedOut = () async => FeedbackService.dropQueue(noBackupDir ?? await PlatformInfo.noBackupDir());
 }
 
 class AppSettings {

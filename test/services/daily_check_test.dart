@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:allmodiary/core/time.dart';
 import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/services/api_client.dart';
@@ -37,13 +38,30 @@ void main() {
   String? latestAnswer;
   late String minAnswer;
 
+  /// How many next requests the server answers 503 (just woken up, data not loaded yet); and all requests.
+  var notReady = 0, asked = 0;
+
+  /// How many next requests get no answer at all.
+  var lost = 0;
+
+  /// What maybeRun waits before asking again.
+  var wait = Duration.zero;
+
+  /// A fresh pass the server hands out with its next answer (the old one is over 30 days old).
+  String? renewal;
+
   setUp(() {
     images = Directory.systemTemp.createTempSync('amd_check_');
     store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
     left = 3;
     fontsAnswer = {'status': 'none'};
-    latestAnswer = null;
+    latestAnswer = '1.0.0';
     minAnswer = '0.1.0';
+    notReady = 0;
+    asked = 0;
+    lost = 0;
+    wait = Duration.zero;
+    renewal = null;
   });
 
   tearDown(() async {
@@ -51,18 +69,27 @@ void main() {
     images.deleteSync(recursive: true);
   });
 
-  Future<DailyCheckService> service() async {
+  Future<DailyCheckService> service({AuthService Function(AuthStorage storage)? authFor}) async {
     final storage = _MemoryStorage()
       ..values['auth_user'] = jsonEncode({'sub': 'u1', 'email': 'me@example.com', 'name': '小明', 'photo': null})
       ..values['auth_app_token'] = 'amd1.a.b'
       ..values['auth_app_token_exp'] =
           '${DateTime.now().toUtc().add(const Duration(days: 100)).millisecondsSinceEpoch ~/ 1000}';
-    final auth = AuthService(storage);
+    final auth = authFor?.call(storage) ?? AuthService(storage);
     await auth.init();
     // Like the server: each check takes one; with none left it answers 429.
     final api = ApiClient(
       baseUrl: 'https://backend.test/all-mo-diary',
       client: MockClient((req) async {
+        asked++;
+        if (lost > 0) {
+          lost--;
+          throw const SocketException('no answer'); // a server still starting up, past the request's time
+        }
+        if (notReady > 0) {
+          notReady--;
+          return http.Response.bytes(utf8.encode(jsonEncode({'code': 'not_ready', 'error': '暫時無法檢查，請稍後再試'})), 503);
+        }
         if (left == 0) {
           return http.Response.bytes(utf8.encode(jsonEncode({'code': 'daily_limit', 'error': '今天的檢查次數已經用完，明天會自動恢復'})), 429);
         }
@@ -78,12 +105,115 @@ void main() {
               'announcement': '',
               'checks_left': left,
               'fonts': fontsAnswer,
+              if (renewal != null) ...{
+                'session_token': renewal,
+                'session_expires_at': DateTime.now().toUtc().add(const Duration(days: 180)).millisecondsSinceEpoch ~/ 1000,
+              },
             })),
             200);
       }),
     )..auth = auth;
-    return DailyCheckService(store: store, auth: auth, api: api, appVersion: () => '1.0.0');
+    return DailyCheckService(store: store, auth: auth, api: api, appVersion: () => '1.0.0', coldStartWait: wait);
   }
+
+  test('a server just woken up: asked again shortly, and only a lasting failure counts against the day', () async {
+    final check = await service();
+    left = 10;
+    notReady = 1; // the first request wakes it up; the data is loaded by the next
+    await check.maybeRun();
+    expect(asked, 2);
+    expect(await store.getSetting(CheckKeys.lastOkDay), '${TimeRules.today()}');
+    expect(await store.getSetting(CheckKeys.failCount), isNull, reason: 'not ready uses no retry');
+
+    await store.setSetting(CheckKeys.lastOkDay, null);
+    asked = 0;
+    notReady = 99;
+    await check.maybeRun();
+    expect(asked, 3, reason: 'two quick retries, then it waits for a later launch');
+    expect(await store.getSetting(CheckKeys.failCount), '1', reason: 'one failure, not one per attempt');
+    expect(await store.getSetting(CheckKeys.lastOkDay), isNull);
+  });
+
+  test('no answer from a server still starting up is asked again shortly too', () async {
+    final check = await service();
+    left = 10;
+    lost = 1;
+    await check.maybeRun();
+    expect(asked, 2);
+    expect(await store.getSetting(CheckKeys.lastOkDay), '${TimeRules.today()}');
+    expect(await store.getSetting(CheckKeys.failCount), isNull);
+  });
+
+  test('returning to the app while a check waits joins it: one failure, not two', () async {
+    wait = const Duration(milliseconds: 50);
+    final check = await service();
+    left = 10;
+    notReady = 99;
+    final first = check.maybeRun();
+    // Back in the app while the first waits to ask again.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final second = check.maybeRun();
+    await Future.wait([first, second]);
+    expect(asked, 3);
+    expect(await store.getSetting(CheckKeys.failCount), '1');
+  });
+
+  test('the newest release not known yet: never「已是最新版」, and asked once more shortly', () async {
+    final check = await service();
+    left = 10;
+    latestAnswer = null;
+    expect(await check.run(), startsWith('暫時無法確認有沒有新版本'));
+    asked = 0;
+    await store.setSetting(CheckKeys.lastOkDay, null);
+    await check.maybeRun();
+    expect(asked, 2, reason: 'the server fetches it in the background after the first request');
+    asked = 0;
+    await check.maybeRun();
+    expect(asked, 0, reason: 'once a day');
+  });
+
+  test('while blocked by a forced update, checks on opening or returning are spaced out and leave some for the button',
+      () async {
+    final check = await service();
+    left = 10;
+    minAnswer = '9.0.0';
+    await check.maybeRun();
+    expect(await check.forceUpdate(), isNotNull);
+    expect(asked, 1);
+    // Back from 「前往更新」 a minute later, and again: no check each time.
+    await check.maybeRun();
+    await check.maybeRun();
+    expect(asked, 1);
+
+    // Hours later: checked again (the minimum may have been lowered meanwhile).
+    Future<void> hoursLater() =>
+        store.setSetting(CheckKeys.lastAt, '${DateTime.now().subtract(const Duration(hours: 3)).millisecondsSinceEpoch}');
+    await hoursLater();
+    await check.maybeRun();
+    expect(asked, 2);
+
+    // Only a couple of the day's checks left: those are for 「重新檢查」.
+    await store.setSetting(CheckKeys.checksLeft, '2');
+    await store.setSetting(CheckKeys.checksLeftDay, '${TimeRules.today()}');
+    await hoursLater();
+    await check.maybeRun();
+    expect(asked, 2);
+    await check.run();
+    expect(asked, 3);
+  });
+
+  test('a fresh pass is kept only for the account the check was sent for', () async {
+    // The account changed while the check waited for the server (here: it already reads as another one).
+    final check = await service(authFor: (storage) => _OtherAccountMeanwhile(storage));
+    left = 10;
+    renewal = 'amd1.for-u1';
+    await check.run();
+    expect(await check.auth.backendToken(), 'amd1.a.b', reason: 'the pass that came back belongs to the account asked for');
+
+    final same = await service();
+    await same.run();
+    expect(await same.auth.backendToken(), 'amd1.for-u1');
+  });
 
   test('each check says how many checks are left today', () async {
     final check = await service();
@@ -186,4 +316,16 @@ void main() {
     expect(UpdateLinks.target(' https://github.com/beethoreven/all-mo-diary-app/releases/latest '),
         'https://github.com/beethoreven/all-mo-diary-app/releases/latest');
   });
+}
+
+/// An account that reads as another one than it signed in as: as when someone else signed in while a check
+/// was on its way.
+class _OtherAccountMeanwhile extends AuthService {
+  _OtherAccountMeanwhile(super._storage);
+
+  @override
+  SignedInUser? get user {
+    final u = super.user;
+    return u == null ? null : SignedInUser(sub: 'someone-else', email: u.email, name: u.name, photoUrl: u.photoUrl);
+  }
 }

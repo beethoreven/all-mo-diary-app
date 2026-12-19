@@ -60,6 +60,23 @@ void main() {
   DiaryInput input(Day day, String title, {String? id, String body = DiaryBody.empty}) =>
       DiaryInput(id: id, day: day, title: title, body: body);
 
+  test('a setting set to what it is already isn\'t written again: nothing watching starts over', () async {
+    final seen = <Map<String, String>>[];
+    final watching = store.watchSettings().listen(seen.add);
+    await pumpEventQueue();
+    await store.setSetting('k', 'v');
+    await pumpEventQueue();
+    final after = seen.length;
+    await store.setSetting('k', 'v');
+    await store.setSetting('missing', null);
+    await pumpEventQueue();
+    expect(seen.length, after);
+    await store.setSetting('k', 'w');
+    await pumpEventQueue();
+    expect(seen.last, {'k': 'w'});
+    await watching.cancel();
+  });
+
   test('saves a diary and finds it by day', () async {
     final d = await store.save(input(nov10, '  第一天  '));
     expect(d.title, '第一天');

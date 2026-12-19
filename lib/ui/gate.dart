@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/log.dart';
 import '../core/time.dart';
+import '../services/auth_service.dart';
 import '../services/daily_check.dart';
 import '../services/feedback_service.dart';
 import '../state/providers.dart';
@@ -58,11 +59,18 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   }
 
   /// The daily check and the sync; neither ever shows a Google screen by itself.
-  Future<void> _background() async {
+  ///
+  /// [meanwhile] runs while the check is under way: the check may wait for a server that has only just
+  /// woken up (DailyCheckService.coldStartWait), and what the user asked for must not wait with it.
+  Future<void> _background({Future<void> Function()? meanwhile}) async {
     final check = ref.read(dailyCheckProvider);
-    await check.maybeRun();
     unawaited(ref.read(syncEngineProvider).maybeSync());
-    // Unsent feedback (no network when it was sent) goes out now, at most 5 tries a day.
+    // Its failures are recorded by the check itself.
+    final checking = check.maybeRun().catchError((Object _) {});
+    if (meanwhile != null) await meanwhile();
+    await checking;
+    // Unsent feedback (no network when it was sent) goes out now, at most 5 tries a day. After the check,
+    // which may have renewed the pass.
     unawaited(ref.read(feedbackServiceProvider).retryQueued().catchError((_) => 0));
     if (!mounted) return;
     final newer = await check.takeNewVersion();
@@ -118,7 +126,12 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 
   Future<void> _onMainScreen() async {
     _started = true;
-    await _background();
+    // A new version or an announcement is told once these are dealt with.
+    await _background(meanwhile: _afterLastTime);
+  }
+
+  /// What the last run left: a crash to tell about, a diary that wasn't saved.
+  Future<void> _afterLastTime() async {
     if (!mounted) return;
     if (await _offerCrashFeedback() || !mounted) return;
     final store = ref.read(storeProvider);
@@ -161,6 +174,10 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 /// This version is below the minimum set in the admin console: explain why and link to the update.
 /// The diaries stay on the phone; checking again (the minimum may have been lowered) is one tap away.
 ///
+/// Checks again by itself on opening the app here and on returning to it (DailyCheckService.maybeRun spaces
+/// those out). Checking needs the sign-in, so when that has expired (or there is none) the page offers it:
+/// otherwise only an update would ever get past this page, even after the minimum was lowered.
+///
 /// ★ The minimum and the link come from the backend. So that a compromised backend can't lock people
 ///   out of their own diaries or send them to someone else's download, this page always offers the
 ///   export (it goes straight to the user's Drive, not through our backend), and the link only opens
@@ -175,8 +192,39 @@ class _ForceUpdatePage extends ConsumerStatefulWidget {
   ConsumerState<_ForceUpdatePage> createState() => _ForceUpdatePageState();
 }
 
-class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
+class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> with WidgetsBindingObserver {
   bool _checking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // Opening the app straight onto this page: the main screen, which checks otherwise, never comes.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _autoCheck());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _autoCheck();
+  }
+
+  /// A check the user didn't ask for: nothing to say about it. A lowered minimum takes this page away.
+  void _autoCheck() {
+    if (!mounted) return;
+    unawaited(ref.read(dailyCheckProvider).maybeRun().catchError((Object _) {}));
+  }
+
+  Future<void> _signIn() async {
+    await signInFlow(context, ref);
+    // Signed in: check at once, that is what the sign-in was for.
+    if (mounted && ref.read(authStateProvider) == AuthState.signedIn) await _recheck();
+  }
 
   Future<void> _recheck() async {
     setState(() => _checking = true);
@@ -213,6 +261,7 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
+    final signedIn = ref.watch(authStateProvider) == AuthState.signedIn;
     return PopScope(
       canPop: false,
       child: Scaffold(
@@ -258,6 +307,10 @@ class _ForceUpdatePageState extends ConsumerState<_ForceUpdatePage> {
                 ]),
                 const SizedBox(height: 8),
                 OutlinedButton(onPressed: _checking ? null : _recheck, child: Text(_checking ? '檢查中…' : '重新檢查')),
+                if (!signedIn) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton(onPressed: _checking ? null : _signIn, child: const Text('登入 Google 帳號')),
+                ],
                 const SizedBox(height: 8),
                 TextButton(onPressed: _openExport, child: const Text('匯出日記')),
               ]),

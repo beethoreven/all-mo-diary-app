@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/log.dart';
+import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import 'widgets/common.dart';
 
@@ -297,12 +298,20 @@ Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser 
             title: const Text('登出'),
             onTap: () => Navigator.pop(ctx, 'logout'),
           ),
+          if (!expired && ref.read(apiClientProvider).configured)
+            ListTile(
+              leading: const Icon(Icons.devices_rounded),
+              title: const Text('登出所有裝置'),
+              subtitle: const Text('用這個帳號登入的其他手機也會登出'),
+              onTap: () => Navigator.pop(ctx, 'logout_all'),
+            ),
         ],
       ),
     ),
   );
   if (!context.mounted) return;
   if (action == 'relogin') return signInFlow(context, ref);
+  if (action == 'logout_all') return signOutEverywhere(context, ref);
   if (action != 'logout') return;
   final inCloud = await ref.read(syncEngineProvider).mediaOn;
   if (!context.mounted) return;
@@ -311,4 +320,30 @@ Future<void> showAccountSheet(BuildContext context, WidgetRef ref, SignedInUser 
   if (!ok) return;
   await auth.signOut();
   if (context.mounted) toast(context, '已登出');
+}
+
+/// 登出所有裝置: the backend stops every pass this account was given so far, then this phone signs out.
+/// Nothing changes here when the backend can't be reached or refuses: the other phones would still be
+/// signed in.
+Future<void> signOutEverywhere(BuildContext context, WidgetRef ref) async {
+  final inCloud = await ref.read(syncEngineProvider).mediaOn;
+  if (!context.mounted) return;
+  final ok = await confirmDialog(context,
+      message: '要登出所有裝置嗎？用這個帳號登入的每一支手機（包括這支）都要重新登入，才能使用需要連線的功能。'
+          '各手機上的日記都會保留。${inCloud ? '存在雲端硬碟的圖片與影片，要再登入才能下載來看。' : ''}',
+      confirm: '登出所有裝置');
+  if (!ok || !context.mounted) return;
+  try {
+    await ref.read(apiClientProvider).revokeAllSessions();
+  } on ApiError catch (e) {
+    AppLog.warn('auth.revoke_all_failed', {'status': e.status, 'code': e.code});
+    if (context.mounted) toast(context, '沒有登出：${e.message}', duration: const Duration(seconds: 5));
+    return;
+  } on NotSignedIn {
+    if (context.mounted) toast(context, '登入已過期，請先重新登入再試', duration: const Duration(seconds: 5));
+    return;
+  }
+  AppLog.info('auth.revoked_all');
+  await ref.read(authServiceProvider).signOut();
+  if (context.mounted) toast(context, '已登出所有裝置');
 }

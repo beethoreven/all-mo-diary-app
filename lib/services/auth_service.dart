@@ -7,6 +7,7 @@ import 'package:google_sign_in_platform_interface/google_sign_in_platform_interf
 import '../core/env.dart';
 import '../core/log.dart';
 import '../core/time.dart';
+import 'api_client.dart' show ApiError;
 
 /// Drive scopes, asked for only when a cloud feature needs them (as the privacy policy promises).
 abstract final class DriveScopes {
@@ -54,10 +55,17 @@ enum AuthState { signedOut, signedIn, sessionExpired }
 /// Trades a Google ID token for the app pass (ApiClient.createSession → POST /all-mo-diary/api/v1/session).
 typedef SessionExchange = Future<({String token, int expiresAt})> Function(String idToken);
 
-/// Where the sign-in is remembered (the app uses Store's settings table; tests use memory).
+/// Where the sign-in is remembered (the app: StoreAuthStorage, the account in Store's settings table and the
+/// pass in a file Android doesn't back up; tests use memory).
 abstract class AuthStorage {
   Future<String?> read(String key);
   Future<void> write(String key, String? value);
+}
+
+/// Storage that can keep several values in one write: the pass and its expiry must not be stored half
+/// (the app closed between the two).
+abstract interface class AuthStorageAllAtOnce {
+  Future<void> writeAll(Map<String, String?> values);
 }
 
 /// Google 登入。登入要撐過「關掉 App 再打開」，只有按「登出」才登出。
@@ -80,6 +88,10 @@ class AuthService extends ChangeNotifier {
   /// 沒有設定後端的版本是 null,這時不會有「登入已過期」。
   SessionExchange? exchange;
 
+  /// Runs on signing out, for what belongs to the account and must not go out under the next one
+  /// (feedback waiting to be sent). Set where the service is made (createAuthService).
+  Future<void> Function()? onSignedOut;
+
   SignedInUser? _user;
   String? _appToken;
   DateTime? _appTokenExpiry;
@@ -90,8 +102,12 @@ class AuthService extends ChangeNotifier {
   bool _initialized = false;
 
   static const _keyUser = 'auth_user';
-  static const _keyToken = 'auth_app_token';
-  static const _keyTokenExpiry = 'auth_app_token_exp';
+  static const _keyToken = tokenKey;
+  static const _keyTokenExpiry = tokenExpiryKey;
+
+  /// The app pass and its expiry: a credential, kept where Android's backup doesn't take it.
+  static const tokenKey = 'auth_app_token';
+  static const tokenExpiryKey = 'auth_app_token_exp';
 
   SignedInUser? get user => _user;
 
@@ -191,20 +207,41 @@ class AuthService extends ChangeNotifier {
     } catch (e) {
       AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
     } finally {
-      await _storage.write(_keyUser, null);
-      await _saveAppToken(null, null);
+      // Each step on its own: one that fails (a file that can't be written) must not keep the others, and
+      // above all showing the user as signed out, from happening.
+      for (final step in [() => _storage.write(_keyUser, null), () => _saveAppToken(null, null)]) {
+        try {
+          await step();
+        } catch (e) {
+          AppLog.warn('auth.signout_step_failed', {'type': e.runtimeType.toString()});
+        }
+      }
+      _appToken = null;
+      _appTokenExpiry = null;
       _idToken = null;
       _idTokenExpiry = null;
       _setUser(null);
       AppLog.info('auth.signed_out');
+      try {
+        await onSignedOut?.call();
+      } catch (e) {
+        AppLog.warn('auth.signout_cleanup_failed', {'type': e.runtimeType.toString()});
+      }
     }
   }
 
   Future<void> _saveAppToken(String? token, int? expiresAt) async {
     _appToken = token;
     _appTokenExpiry = expiresAt == null ? null : DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000, isUtc: true);
-    await _storage.write(_keyToken, token);
-    await _storage.write(_keyTokenExpiry, expiresAt?.toString());
+    final values = {_keyToken: token, _keyTokenExpiry: expiresAt?.toString()};
+    final storage = _storage;
+    if (storage is AuthStorageAllAtOnce) {
+      await (storage as AuthStorageAllAtOnce).writeAll(values);
+    } else {
+      for (final e in values.entries) {
+        await storage.write(e.key, e.value);
+      }
+    }
   }
 
   /// 測試用:模擬「這次開 App 有按登入、手上有一張 ID Token」(真的登入要經過 Google 的畫面)。
@@ -219,7 +256,22 @@ class AuthService extends ChangeNotifier {
     final idToken = _usableIdToken;
     final fn = exchange;
     if (idToken == null || fn == null) throw const NotSignedIn();
-    final result = await fn(idToken);
+    final ({String token, int expiresAt}) result;
+    try {
+      result = await fn(idToken);
+    } on ApiError catch (e) {
+      if (e.status != 401) rethrow;
+      // The backend refuses this sign-in's ID token (登出所有裝置 on some phone after it was issued): it is
+      // no use any more. The screen turns to 「登入已過期」, rather than showing signed in while every request
+      // fails.
+      if (_idToken == idToken) {
+        _idToken = null;
+        _idTokenExpiry = null;
+      }
+      AppLog.warn('auth.id_token_refused');
+      notifyListeners();
+      throw const NotSignedIn();
+    }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');
     return result.token;
@@ -249,14 +301,24 @@ class AuthService extends ChangeNotifier {
   }
 
   /// 後端在每日檢查的回應裡附了一張新的通行證(舊的發出超過 30 天):換上新的。
-  Future<void> renewBackendToken(String token, int expiresAt) async {
-    if (_user == null) return;
+  ///
+  /// [forSub]: the account the check that brought it was sent for. Another one signed in meanwhile (the
+  /// check can wait long for a server waking up): the pass isn't theirs, and isn't kept.
+  Future<void> renewBackendToken(String token, int expiresAt, {String? forSub}) async {
+    if (_user == null || (forSub != null && _user!.sub != forSub)) return;
     await _saveAppToken(token, expiresAt);
     AppLog.info('auth.session_renewed');
   }
 
   /// 後端回 401(通行證無效或過期):丟掉,下次 backendToken() 會試著重換,換不到就要重新登入。
-  Future<void> invalidateBackendToken() async {
+  ///
+  /// [sent] 是被拒絕的那張。手上的已經不是它(請求送出後,每日檢查或重新登入換了新的)就不動:
+  /// 晚回來的 401 只說舊的那張不能用,不能把新的也丟掉。
+  Future<void> invalidateBackendToken([String? sent]) async {
+    if (sent != null && sent != _appToken) {
+      AppLog.info('auth.refusal_of_old_pass');
+      return;
+    }
     await _saveAppToken(null, null);
     notifyListeners();
   }

@@ -18,6 +18,7 @@ import 'package:allmodiary/services/housekeeping.dart';
 import 'package:allmodiary/services/sync_engine.dart';
 import 'package:allmodiary/services/video_service.dart';
 import 'package:allmodiary/state/providers.dart';
+import 'package:allmodiary/ui/editor/diary_page.dart';
 import 'package:allmodiary/ui/editor/toolbar.dart';
 import 'package:allmodiary/ui/editor/video_player_page.dart';
 import 'package:allmodiary/ui/editor/video_trim_page.dart';
@@ -34,6 +35,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:image_picker/image_picker.dart' show XFile;
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -72,12 +75,14 @@ void main() {
     List<Override> overrides = const [],
     Map<String, String> settings = const {},
     Size size = const Size(1080, 2400),
+    Future<void> Function(Store store)? before,
+    ApiClient Function(AuthService auth)? api,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     final store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
-    final auth = AuthService(StoreAuthStorage(store));
+    final auth = AuthService(StoreAuthStorage(store, passDir: images.path));
     await tester.runAsync(() async {
       if (name != null) await store.setSetting(Keys.userName, name);
       for (final e in settings.entries) {
@@ -86,6 +91,7 @@ void main() {
       for (final d in diaries) {
         await store.save(d);
       }
+      await before?.call(store);
       if (signedIn) {
         await store.setSetting('auth_user', jsonEncode({'sub': 'u1', 'email': 'me@example.com', 'name': '小明'}));
       }
@@ -98,7 +104,7 @@ void main() {
           authServiceProvider.overrideWithValue(auth),
           diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = images.path),
           // No backend in UI tests: the daily check and feedback stay off the network.
-          apiClientProvider.overrideWithValue(ApiClient(baseUrl: '')),
+          apiClientProvider.overrideWithValue(api?.call(auth) ?? ApiClient(baseUrl: '')),
           // No phone to ask about its network.
           wifiArrivedProvider.overrideWithValue(const Stream<void>.empty()),
           ...overrides,
@@ -134,8 +140,13 @@ void main() {
 
     setUp(() => UrlLauncherPlatform.instance = launcher = _FakeLauncher());
 
-    Future<void> blocked(WidgetTester tester, String url, {String reason = '', Size? size}) async {
-      await pumpApp(tester, overrides: [appVersionProvider.overrideWithValue('1.0.0')], size: size ?? const Size(1080, 2400), settings: {
+    Future<void> blocked(WidgetTester tester, String url,
+        {String reason = '', Size? size, bool signedIn = false, List<Override> overrides = const []}) async {
+      await pumpApp(tester,
+          signedIn: signedIn,
+          overrides: [appVersionProvider.overrideWithValue('1.0.0'), ...overrides],
+          size: size ?? const Size(1080, 2400),
+          settings: {
         CheckKeys.forceMin: '9.0.0',
         CheckKeys.forceUrl: url,
         CheckKeys.forceReason: reason,
@@ -182,6 +193,41 @@ void main() {
       await settle(tester);
     });
 
+    appTest('not signed in (or the sign-in expired): the page has a sign-in button, as checking again needs one',
+        (tester) async {
+      await blocked(tester, release);
+      expect(find.text('登入 Google 帳號'), findsOneWidget);
+    });
+
+    appTest('signed in: no sign-in button', (tester) async {
+      await blocked(tester, release, signedIn: true);
+      expect(find.text('登入 Google 帳號'), findsNothing);
+    });
+
+    appTest('opening the app on this page checks by itself, and so does returning to it', (tester) async {
+      late _CountingCheck check;
+      await blocked(tester, release, overrides: [
+        dailyCheckProvider.overrideWith((ref) => check = _CountingCheck(
+            store: ref.watch(storeProvider),
+            auth: ref.watch(authServiceProvider),
+            api: ref.watch(apiClientProvider),
+            appVersion: () => '1.0.0')),
+      ]);
+      expect(check.runs, 1, reason: 'the minimum may have been lowered since: without this only 重新檢查 would find out');
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await settle(tester);
+      expect(check.runs, 2, reason: 'how often it really asks the server is up to DailyCheckService.maybeRun');
+    });
+
     appTest('no link set: the website', (tester) async {
       await blocked(tester, '');
       await tester.tap(find.text(UpdateLinks.website));
@@ -196,7 +242,13 @@ void main() {
       await blocked(tester, release,
           reason: '這是一段比較長的更新原因，用來確認小螢幕放大字級時版面不會超出畫面。', size: const Size(960, 1920));
       expect(tester.takeException(), isNull);
-      for (final f in [find.text('前往更新'), find.byTooltip('複製更新網址'), find.text('重新檢查'), find.text('匯出日記')]) {
+      for (final f in [
+        find.text('前往更新'),
+        find.byTooltip('複製更新網址'),
+        find.text('重新檢查'),
+        find.text('登入 Google 帳號'),
+        find.text('匯出日記'),
+      ]) {
         await tester.scrollUntilVisible(f, 50, scrollable: find.byType(Scrollable).first);
         expect(f.hitTestable(), findsOneWidget);
       }
@@ -233,6 +285,60 @@ void main() {
     final saved = await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 11)));
     expect(saved!.title, '下雨天');
     expect(saved.mood, isNull);
+  });
+
+  appTest('what is being written is kept as a draft every 3 seconds, but no timer runs while the app is away',
+      (tester) async {
+    final store = await pumpApp(tester);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
+    await settle(tester);
+    Finder title() => find.widgetWithText(TextField, '標題');
+    await tester.enterText(title(), '第一句');
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    Future<String> drafted() async => (await tester.runAsync(store.drafts))!.single.title;
+    expect(await drafted(), '第一句');
+
+    void lifecycle(List<AppLifecycleState> states) {
+      for (final state in states) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+    }
+
+    lifecycle([AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]);
+    await settle(tester);
+    // Something that changes the text while away (here typed by the test) waits for the return.
+    await tester.enterText(find.byType(TextField).first, '第二句');
+    await tester.pump(const Duration(seconds: 10));
+    await settle(tester);
+    expect(await drafted(), '第一句', reason: 'the draft timer is stopped while the app is in the background');
+
+    lifecycle([AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]);
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect(await drafted(), '第二句', reason: 'back in the app, within the 3 seconds again');
+  });
+
+  appTest('an open diary nobody types in is not read again and again for the draft; a new mood counts', (tester) async {
+    final store = await pumpApp(tester);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
+    await settle(tester);
+    await tester.enterText(find.widgetWithText(TextField, '標題'), '寫好了');
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect((await tester.runAsync(store.drafts))!.single.title, '寫好了');
+    final reads = DiaryPage.draftReads;
+    await tester.pump(const Duration(seconds: 30));
+    await settle(tester);
+    expect(DiaryPage.draftReads, reads, reason: 'nothing changed: the whole diary is not serialized every 3 seconds');
+    await tester.tap(find.bySemanticsLabel('心情：無'));
+    await settle(tester);
+    await tester.tap(find.text('開心').last);
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect(DiaryPage.draftReads, reads + 1);
+    expect((await tester.runAsync(store.drafts))!.single.mood, Mood.happy.code);
   });
 
   group('mood', () {
@@ -1097,6 +1203,102 @@ void main() {
     expect(find.textContaining('只有 2 個在雲端硬碟裡找不到'), findsOneWidget);
   });
 
+  appTest('a draft left last time is offered at once, while the daily check still waits for a server waking up',
+      (tester) async {
+    final waking = Completer<void>();
+    addTearDown(() {
+      if (!waking.isCompleted) waking.complete();
+    });
+    late _WaitingCheck check;
+    await pumpApp(tester,
+        signedIn: true,
+        // Written last time, and the app closed before it was saved.
+        before: (store) => store.saveDraft(
+            key: Store.newDraftKey(const Day(2026, 11, 10)),
+            day: const Day(2026, 11, 10),
+            title: '沒存的',
+            body: DiaryBody.empty),
+        overrides: [
+          dailyCheckProvider.overrideWith((ref) => check = _WaitingCheck(waking.future,
+              store: ref.watch(storeProvider),
+              auth: ref.watch(authServiceProvider),
+              api: ref.watch(apiClientProvider),
+              appVersion: () => '1.0.0')),
+        ]);
+    expect(check.started, isTrue);
+    expect(find.textContaining('有上次沒儲存的內容'), findsOneWidget, reason: 'what the user asked for doesn\'t wait for the server');
+    await tester.tap(find.text('不要'));
+    await settle(tester);
+    waking.complete();
+    await settle(tester);
+  });
+
+  appTest('an import goes on when its page is left: the diaries still sync, and how it ended is still told',
+      (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cache = Directory.systemTemp.createTempSync('amd_ui_cache_');
+    final paths = PathProviderPlatform.instance, pickers = FilePickerPlatform.instance;
+    final picker = _FilePicker();
+    PathProviderPlatform.instance = _CacheFolder(cache.path);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() {
+      PathProviderPlatform.instance = paths;
+      FilePickerPlatform.instance = pickers;
+      cache.deleteSync(recursive: true);
+    });
+    final archive = Archive();
+    final data = utf8.encode(jsonEncode({
+      'format_version': ExportService.formatVersion,
+      'user_name': null,
+      'diaries': [
+        for (var i = 0; i < 300; i++)
+          {
+            'id': 'left-$i',
+            'day': const Day(2025, 1, 1).addDays(i).toString(),
+            'title': '第 $i 篇',
+            'body': DiaryBody.empty,
+            'created_at': 1,
+            'updated_at': 2,
+          },
+      ],
+    }));
+    archive.addFile(ArchiveFile('data.json', data.length, data));
+    final package = File(p.join(cache.path, 'file_picker', '3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9e', 'transfer.zip'))
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(ZipEncoder().encode(archive));
+
+    final cloud = FakeCloud();
+    final store = await pumpApp(tester,
+        signedIn: true, settings: {SyncKeys.diaries: '1', SyncKeys.account: 'u1'}, overrides: [syncWith(cloud)]);
+    final service =
+        ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
+    await settle(tester);
+    await tester.tap(find.text('匯入/匯出'));
+    await settle(tester);
+    final before = cloud.files.length;
+    picker.next = package.path;
+    await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+    // Left as soon as the import has begun.
+    for (var i = 0; i < 100 && service.step.value == null; i++) {
+      await tester.pump(const Duration(milliseconds: 1));
+    }
+    expect(service.step.value, isNotNull);
+    await tester.binding.handlePopRoute(); // Android's back
+    var said = false;
+    for (var i = 0; i < 400 && !(said && service.step.value == null && cloud.files.length > before); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 50));
+      said = said || find.textContaining('匯入完成').evaluate().isNotEmpty;
+    }
+    expect(find.text('匯入/匯出'), findsNothing, reason: 'the page was left');
+    expect(said, isTrue, reason: 'how the import ended is told on the screen that shows');
+    expect(service.step.value, isNull);
+    expect(await tester.runAsync(() async => (await store.allDiaryRows()).length), 300);
+    expect(cloud.files.length, greaterThan(before), reason: 'the imported diaries are synced');
+    await settle(tester);
+  });
+
   for (final on in [true, false]) {
     appTest('signing out ${on ? 'says what becomes of the images in the cloud' : 'with nothing in the cloud just asks'}',
         (tester) async {
@@ -1111,6 +1313,68 @@ void main() {
       await settle(tester);
     });
   }
+
+  for (final answer in [200, 500]) {
+    appTest('登出所有裝置 ${answer == 200 ? 'signs this phone out once the backend has done it' : 'that fails changes nothing here'}',
+        (tester) async {
+      final asked = <String>[];
+      final store = await pumpApp(tester,
+          signedIn: true,
+          before: (s) => StoreAuthStorage(s, passDir: images.path).writeAll({
+                'auth_app_token': 'amd1.mine',
+                'auth_app_token_exp': '${DateTime(2100).millisecondsSinceEpoch ~/ 1000}',
+              }),
+          api: (auth) => ApiClient(
+              baseUrl: 'https://backend.test/all-mo-diary',
+              client: MockClient((req) async {
+                // The daily check on opening the app: not this test's.
+                if (!req.url.path.endsWith('/revoke-all')) return http.Response('{"code":"x","error":"x"}', 404);
+                asked.add('${req.url.path} ${req.headers['Authorization']}');
+                return answer == 200
+                    ? http.Response('{"status":"ok"}', 200)
+                    : http.Response.bytes(utf8.encode('{"code":"x","error":"伺服器忙"}'), 500);
+              }))
+            ..auth = auth);
+      await tester.tap(find.byType(CircleAvatar));
+      await settle(tester);
+      await tester.tap(find.text('登出所有裝置'));
+      await settle(tester);
+      expect(find.textContaining('每一支手機（包括這支）都要重新登入'), findsOneWidget);
+      expect(find.textContaining('各手機上的日記都會保留'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, '登出所有裝置'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(asked, ['/all-mo-diary/api/v1/session/revoke-all Bearer amd1.mine']);
+      final user = await tester.runAsync(() => store.getSetting('auth_user'));
+      if (answer == 200) {
+        expect(user, isNull);
+        expect(find.text('已登出所有裝置'), findsOneWidget);
+        expect(find.byTooltip('用 Google 帳號登入'), findsOneWidget);
+      } else {
+        expect(user, isNotNull, reason: 'the other phones are still signed in, so this one stays too');
+        expect(find.textContaining('沒有登出：伺服器忙'), findsOneWidget);
+      }
+      await tester.pump(const Duration(seconds: 6));
+      await settle(tester);
+    });
+  }
+
+  appTest('登出所有裝置 is not offered while the sign-in has expired: it needs a pass that works', (tester) async {
+    // No pass on the phone, and a backend to get one from: 「登入已過期」.
+    await pumpApp(tester, signedIn: true, api: (auth) {
+      auth.exchange = (_) async => throw StateError('not in this test');
+      return ApiClient(baseUrl: 'https://backend.test/all-mo-diary', client: MockClient((_) async => http.Response('', 404)))
+        ..auth = auth;
+    });
+    await tester.tap(find.byType(CircleAvatar));
+    await settle(tester);
+    expect(find.text('重新登入'), findsOneWidget);
+    expect(find.text('登出所有裝置'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
+    await settle(tester);
+  });
 
   appTest('turning it off says so, not what an earlier sync had failed of', (tester) async {
     await pumpApp(tester, signedIn: true, settings: {
@@ -1356,5 +1620,29 @@ class _FakeLauncher extends UrlLauncherPlatform with MockPlatformInterfaceMixin 
   Future<bool> launchUrl(String url, LaunchOptions options) async {
     opened.add(url);
     return true;
+  }
+}
+
+/// Counts the checks the app starts by itself (opening, returning); asks no server.
+class _CountingCheck extends DailyCheckService {
+  _CountingCheck({required super.store, required super.auth, required super.api, required super.appVersion});
+
+  var runs = 0;
+
+  @override
+  Future<void> maybeRun() async => runs++;
+}
+
+/// A check that waits for [until], as for a server that is only waking up.
+class _WaitingCheck extends DailyCheckService {
+  _WaitingCheck(this.until, {required super.store, required super.auth, required super.api, required super.appVersion});
+
+  final Future<void> until;
+  var started = false;
+
+  @override
+  Future<void> maybeRun() {
+    started = true;
+    return until;
   }
 }

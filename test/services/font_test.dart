@@ -12,6 +12,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+/// Where the backend's font uploads end up (router-backend github_release.py: repo general-fonts, tag all-mo-diary).
+const _release = 'https://github.com/beethoreven/general-fonts/releases/download/all-mo-diary/font-1-f7508626.otf.gz';
+
 /// A cmap table with one format 12 subtable mapping [ranges] (inclusive, glyph ids from 1).
 ByteData cmap12(List<(int, int)> ranges) {
   final b = BytesBuilder();
@@ -92,7 +95,7 @@ void main() {
         sort: 0,
         disabled: false,
         licensed: true,
-        downloadUrl: 'https://example/font.otf.gz',
+        downloadUrl: _release,
         downloadBytes: gz.length,
         downloadSha256: '',
         fontBytes: font.length,
@@ -122,7 +125,7 @@ void main() {
         sort: 0,
         disabled: false,
         licensed: true,
-        downloadUrl: 'https://example/font.otf.gz',
+        downloadUrl: _release,
         downloadBytes: gz.length,
         downloadSha256: '',
         fontBytes: 1000,
@@ -152,7 +155,7 @@ void main() {
         sort: 0,
         disabled: false,
         licensed: true,
-        downloadUrl: 'https://example/font.otf.gz',
+        downloadUrl: _release,
         downloadBytes: gz.length,
         downloadSha256: '',
         fontBytes: font.length,
@@ -226,6 +229,55 @@ void main() {
     expect(entries[1].paragraphs.map((p) => p.text),
         ['Copyright 2021 The Example Project Authors', 'SIL Open Font License 1.1']);
     expect(await fontLicenses(() async => FontCatalog.empty).toList(), isEmpty);
+  });
+
+  test('a font list pointing anywhere but the fonts repo\'s release is refused before anything is downloaded', () async {
+    final dir = Directory.systemTemp.createTempSync('amd_fonts_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final font = Uint8List.fromList([...'OTTO'.codeUnits, ...List.generate(5000, (i) => i % 256)]);
+    final gz = gzip.encode(font);
+    final asked = <Uri>[];
+    final client = MockClient.streaming((req, _) async {
+      asked.add(req.url);
+      return http.StreamedResponse(Stream.value(gz), 200);
+    });
+    final manager = FontManager(dir, client: client);
+    FontInfo at(String url) => FontInfo(
+        id: 9,
+        name: '測試',
+        sort: 0,
+        disabled: false,
+        licensed: true,
+        downloadUrl: url,
+        downloadBytes: gz.length,
+        downloadSha256: '',
+        fontBytes: font.length,
+        // The hash comes from the same backend as the address, so it can't be what stops this.
+        fontSha256: sha256.convert(font).toString());
+    const base = 'https://github.com/beethoreven/general-fonts/releases/download/all-mo-diary';
+    for (final url in [
+      'https://evil.example/font.otf.gz',
+      'http://github.com/beethoreven/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+      'https://github.com.evil.example/beethoreven/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+      'https://github.com:8443/beethoreven/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+      'https://someone@github.com/beethoreven/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+      'https://github.com/someone/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+      'https://github.com/beethoreven/all-mo-diary-app/releases/download/all-mo-diary/f.otf.gz',
+      'https://github.com/beethoreven/general-fonts/releases/download/all-know-note/f.otf.gz',
+      'https://github.com/beethoreven/general-fonts/issues/1/f.otf.gz',
+      '$base/',
+      '$base/f.otf.gz?x=1',
+      '$base/../../../../other/repo/f.otf.gz',
+      '$base/sub/f.otf.gz',
+      'github.com/beethoreven/general-fonts/releases/download/all-mo-diary/f.otf.gz',
+    ]) {
+      await expectLater(manager.install(at(url)), throwsA(isA<FontProblem>()), reason: url);
+      expect(await manager.isInstalled(at(url)), isFalse, reason: url);
+    }
+    expect(asked, isEmpty, reason: 'nothing is downloaded from an address that is not ours');
+
+    await manager.install(at(_release));
+    expect(asked.single.toString(), _release, reason: 'what the backend really publishes is installed');
   });
 
   test('a font list that cannot be read leaves the other licences on the page', () async {

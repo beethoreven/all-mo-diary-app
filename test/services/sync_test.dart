@@ -13,6 +13,7 @@ import 'package:allmodiary/services/drive_store.dart';
 import 'package:allmodiary/services/sync_engine.dart';
 import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 
@@ -26,6 +27,15 @@ class _MemoryStorage implements AuthStorage {
 
   @override
   Future<void> write(String key, String? value) async => value == null ? values.remove(key) : values[key] = value;
+}
+
+/// The sign-in of [sub], as the phone remembers it.
+Future<AuthService> _signedIn(String sub) async {
+  final storage = _MemoryStorage()
+    ..values['auth_user'] = jsonEncode({'sub': sub, 'email': '$sub@example.com', 'name': null, 'photo': null});
+  final auth = AuthService(storage);
+  await auth.init();
+  return auth;
 }
 
 /// One simulated phone: its own database and folders, the shared fake cloud, a signed-in account.
@@ -105,6 +115,38 @@ void main() {
   tearDown(() async {
     await a.dispose();
     await b.dispose();
+  });
+
+  /// What the app logs while [body] runs (the log lines it prints in tests).
+  Future<List<Map<String, Object?>>> logged(Future<void> Function() body) async {
+    final lines = <Map<String, Object?>>[];
+    final print = debugPrint;
+    debugPrint = (message, {wrapWidth}) {
+      if (message != null && message.startsWith('[amd] ')) {
+        lines.add((jsonDecode(message.substring(6)) as Map).cast<String, Object?>());
+      }
+    };
+    try {
+      await body();
+    } finally {
+      debugPrint = print;
+    }
+    return lines;
+  }
+
+  test('a change not sent yet that a newer one from another phone replaces leaves a line in the log, without the '
+      'diary\'s text', () async {
+    final d = await a.store.save(DiaryInput(day: day, title: '原文', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    await b.sync.setDiariesOn(true);
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '乙還沒送出的', body: DiaryBody.empty));
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await a.store.save(DiaryInput(id: d.id, day: day, title: '甲較新的', body: DiaryBody.empty));
+    await a.sync.syncNow();
+    final lines = await logged(() => b.sync.syncNow());
+    expect((await b.store.diaryOn(day))!.title, '甲較新的', reason: 'newer wins');
+    expect(lines.where((l) => l['c'] == 'sync.unsent_replaced'), hasLength(1));
+    expect(jsonEncode(lines), isNot(contains('乙還沒送出的')));
   });
 
   test('a diary written on one phone reaches the other, edits and deletions follow', () async {
@@ -591,22 +633,74 @@ void main() {
     expect(await a.store.imageFile(id).exists(), isFalse);
   });
 
-  test('the cloud copy changed, or the cloud can\'t be asked: the phone keeps its copy', () async {
+  test('the cloud copy is another file: the phone\'s goes up again; the cloud can\'t be asked: the phone keeps its copy',
+      () async {
     final id = await oneImage();
     await a.sync.setMediaOn(false);
     final entry = cloud.files[inCloud('$id.jpg')]!;
     entry.bytes = [1, 2, 3];
     await a.sync.setMediaOn(true);
-    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg').map((f) => f.bytes), anyElement(equals(bytes)),
+        reason: 'the phone\'s was the only copy of it: it goes up, and isn\'t kept on the phone for ever');
+    expect(await a.store.imageFile(id).exists(), isFalse, reason: 'given up once the cloud has it');
+    expect(await (await a.sync.resolveImage(id))!.readAsBytes(), bytes);
 
-    entry.bytes = bytes;
+    await a.sync.setMediaOn(false);
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
     cloud.offline = true;
-    await a.sync.syncNow();
+    await a.sync.setMediaOn(true);
     expect(a.sync.state, SyncState.error);
     expect(await a.store.imageFile(id).readAsBytes(), bytes);
     cloud.offline = false;
     await a.sync.syncNow();
     expect(await a.store.imageFile(id).exists(), isFalse);
+  });
+
+  test('the cloud told no MD5 when it went up, and its file of that name turns out to be another one: the phone\'s '
+      'goes up again', () async {
+    cloud.tellsNoMd5 = true;
+    final id = await oneImage();
+    expect(await a.store.imageFile(id).readAsBytes(), bytes);
+    cloud.files[inCloud('$id.jpg')]!.bytes = [1, 2, 3];
+    cloud.tellsNoMd5 = false;
+    await a.sync.syncNow();
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg').map((f) => f.bytes), anyElement(equals(bytes)));
+    await a.sync.syncNow();
+    expect(await a.store.imageFile(id).exists(), isFalse, reason: 'given up once the cloud has it');
+    expect(await (await a.sync.resolveImage(id))!.readAsBytes(), bytes);
+  });
+
+  test('a download that is due, while the cloud\'s file of that name is another one: it is the last copy, and goes '
+      'up again', () async {
+    final id = await addImage(a, justNow: true);
+    await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
+    await a.sync.setDiariesOn(true);
+    await a.sync.setMediaOn(true);
+    expect(await a.store.cachedImageFile(id).readAsBytes(), bytes, reason: 'just added: kept at hand for 7 days');
+    cloud.files[inCloud('$id.jpg')]!.bytes = [1, 2, 3];
+    await a.later(const Duration(days: 8));
+    await a.sync.syncNow();
+    expect(cloud.files.values.where((f) => f.name == '$id.jpg').map((f) => f.bytes), anyElement(equals(bytes)));
+    expect(await (await a.sync.resolveImage(id))!.readAsBytes(), bytes);
+  });
+
+  test('the folders are looked up once, not on every pass; again, in the same pass, once one is gone', () async {
+    await oneImage();
+    final first = cloud.folderLookups;
+    final second = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(1), title: '二', body: bodyWithImage(second)));
+    await a.sync.syncNow();
+    await a.sync.syncNow();
+    expect(cloud.folderLookups, first, reason: 'the same folder');
+
+    // Deleted for good in Drive: looked up (and made) again, and the upload goes on in the same pass.
+    cloud.goneFolders.add('folder:全心日記/圖片');
+    final third = await addImage(a);
+    await a.store.save(DiaryInput(day: day.addDays(2), title: '三', body: bodyWithImage(third)));
+    await a.sync.syncNow();
+    expect(a.sync.state, SyncState.ok);
+    expect(inFolder('$third.jpg', ['全心日記', '圖片 (new)']), isTrue);
+    expect(a.files, isEmpty, reason: 'in the cloud now, so given up on the phone');
   });
 
   test('an ordinary pass asks the cloud about no file', () async {
@@ -1288,19 +1382,17 @@ void main() {
     expect(await b.sync.resolveImage(id), isNotNull);
   });
 
-  test('uploaded into a folder that went to the trash meanwhile: the phone keeps it and uploads to a new one', () async {
+  test('uploaded into a folder that went to the trash meanwhile: it goes to a new one in the same pass', () async {
     final id = await addImage(a);
     await a.store.save(DiaryInput(day: day, title: '圖', body: bodyWithImage(id)));
     await a.sync.setDiariesOn(true);
     cloud.beforeUpload = (_) async => cloud.trashedFolders.add('folder:全心日記/圖片');
     await a.sync.setMediaOn(true);
-    expect(a.sync.state, SyncState.error);
-    expect(a.sync.lastError, contains('垃圾桶'));
-    expect(await a.store.imageFile(id).readAsBytes(), bytes);
     cloud.beforeUpload = null;
-    await a.sync.syncNow();
+    // Looked up (and made) again, and uploaded there in the same pass; the copy in the trash is gone.
     expect(a.sync.state, SyncState.ok);
     expect(inFolder('$id.jpg', ['全心日記', '圖片 (new)']), isTrue);
+    expect(inFolder('$id.jpg', ['全心日記', '圖片']), isFalse);
     expect(a.files, isEmpty);
   });
 
@@ -1410,6 +1502,145 @@ void main() {
     await b.sync.syncNow();
     expect((await b.store.diaryOn(day))!.title, '甲較晚');
     expect((await a.store.diaryOn(day))!.title, '甲較晚');
+  });
+
+  test('two phones write the same diary at once and the older write lands last: the phone whose write was '
+      'overwritten finds out, and the newer version wins on both', () async {
+    final d = await a.store.save(DiaryInput(day: day, title: '原文', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    await b.sync.setDiariesOn(true);
+    final entry = cloud.files.values.singleWhere((f) => f.name == 'amd_diary_${d.id}.json');
+    await b.store.save(DiaryInput(id: d.id, day: day, title: '乙較早', body: DiaryBody.empty));
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await a.store.save(DiaryInput(id: d.id, day: day, title: '甲較晚', body: DiaryBody.empty));
+    final before = (bytes: List.of(entry.bytes), props: Map.of(entry.props));
+    cloud.afterWrite = (name) async {
+      if (name != entry.name) return;
+      cloud.afterWrite = null;
+      // b had checked the cloud before a wrote, and writes now: its older version replaces a's unseen.
+      entry
+        ..bytes = before.bytes
+        ..props.addAll(before.props);
+      await b.sync.syncNow();
+    };
+    await a.sync.syncNow();
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    expect((await a.store.diaryOn(day))!.title, '甲較晚');
+    expect((await b.store.diaryOn(day))!.title, '甲較晚', reason: 'a\'s newer version must not stay only on a');
+  });
+
+  for (final ours in ['later', 'earlier']) {
+    test('a diary sent as a new file by two phones at once, this phone\'s file the $ours: every phone reads the '
+        'newer one, whatever order Drive lists them in', () async {
+      final d = await a.store.save(DiaryInput(day: day, title: '這支的', body: DiaryBody.empty));
+      await a.sync.setDiariesOn(true);
+      final entry = cloud.files.values.singleWhere((f) => f.name == 'amd_diary_${d.id}.json');
+      final m = (jsonDecode(utf8.decode(entry.bytes)) as Map).cast<String, Object?>();
+      final u = int.parse(entry.props['u']!) + (ours == 'later' ? -1000 : 1000);
+      m
+        ..['title'] = '另一支的'
+        ..['updated_at'] = u;
+      // Listed after this phone's file, as Drive may.
+      cloud.files['double'] = FakeEntry(entry.name, utf8.encode(jsonEncode(m)), {...entry.props, 'u': '$u'}, appData: true);
+      final newer = ours == 'later' ? '這支的' : '另一支的';
+      final lines = await logged(() => a.sync.syncNow());
+      expect(lines.where((l) => l['c'] == 'sync.double_dropped'), hasLength(1), reason: 'the one that lost leaves a trace');
+      expect(jsonEncode(lines), isNot(anyOf(contains('這支的'), contains('另一支的'))));
+      await b.sync.setDiariesOn(true);
+      expect((await a.store.diaryOn(day))!.title, newer);
+      expect((await b.store.diaryOn(day))!.title, newer);
+      expect(cloud.files.values.where((f) => f.name == entry.name), hasLength(1), reason: 'the one nobody reads goes');
+      // An edit goes to the file every phone reads.
+      await b.store.save(DiaryInput(id: d.id, day: day, title: '乙改的', body: DiaryBody.empty));
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      expect((await a.store.diaryOn(day))!.title, '乙改的');
+      // Deleted: no file keeps its text.
+      await a.store.delete(d.id);
+      await a.sync.syncNow();
+      final left = [for (final f in cloud.files.values) if (f.name == entry.name) utf8.decode(f.bytes)];
+      expect(left, hasLength(1));
+      expect(left.single, isNot(anyOf(contains('這支的'), contains('另一支的'), contains('乙改的'))));
+    });
+  }
+
+  test('a file that always reads as changed doesn\'t keep the sync going round', () async {
+    final d = await a.store.save(DiaryInput(day: day, title: '一', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    // Its time in the listing is newer than this phone's version, what is in it older (broken, or written
+    // by something else): it never comes down, and always reads as changed.
+    final entry = cloud.files.values.singleWhere((f) => f.name == 'amd_diary_${d.id}.json');
+    final m = (jsonDecode(utf8.decode(entry.bytes)) as Map).cast<String, Object?>();
+    entry
+      ..bytes = utf8.encode(jsonEncode({...m, 'updated_at': (m['updated_at']! as int) - 1000}))
+      ..props['u'] = '${int.parse(entry.props['u']!) + 100000}';
+    final before = cloud.listings;
+    await a.sync.syncNow();
+    expect(cloud.listings - before, lessThanOrEqualTo(4));
+  });
+
+  test('the user name: one saved while it goes up goes up too', () async {
+    await a.store.setSetting(Keys.userName, '甲');
+    await a.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs()}');
+    cloud.beforeWrite = (name) async {
+      if (name != 'amd_profile.json') return;
+      cloud.beforeWrite = null;
+      await a.store.setSetting(Keys.userName, '甲改名');
+      await a.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs() + 1000}');
+    };
+    await a.sync.setDiariesOn(true);
+    await a.sync.syncNow();
+    await b.sync.setDiariesOn(true);
+    expect(await b.store.getSetting(Keys.userName), '甲改名');
+  });
+
+  test('the user name: one saved while the cloud\'s comes down stays, and goes up', () async {
+    await b.store.setSetting(Keys.userName, '乙');
+    await b.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs()}');
+    await b.sync.setDiariesOn(true);
+    await a.store.setSetting(Keys.userName, '甲');
+    await a.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs() - 1000}');
+    await a.sync.setDiariesOn(true);
+    await b.store.setSetting(Keys.userName, '乙改名');
+    await b.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs() + 1000}');
+    await b.sync.syncNow();
+    cloud.beforeRead = () async {
+      cloud.beforeRead = null;
+      await a.store.setSetting(Keys.userName, '甲剛改的');
+      await a.store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs() + 5000}');
+    };
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(Keys.userName), '甲剛改的');
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    expect(await b.store.getSetting(Keys.userName), '甲剛改的');
+  });
+
+  test('back on the first account\'s Drive after another\'s: nothing deleted comes back, nothing is doubled', () async {
+    final d1 = await a.store.save(DiaryInput(day: day, title: '要刪的', body: DiaryBody.empty));
+    final d2 = await a.store.save(DiaryInput(day: day.addDays(1), title: '要改的', body: DiaryBody.empty));
+    await a.sync.setDiariesOn(true);
+    await b.sync.setDiariesOn(true);
+    // a turns the sync off and on again under another account, with that account's Drive.
+    final other = FakeCloud();
+    await a.sync.setDiariesOn(false);
+    final asOther = SyncEngine(store: a.store, auth: await _signedIn('u2'), cloud: ({required interactive}) => other);
+    await asOther.setDiariesOn(true);
+    expect(other.files.values.where((f) => f.name.startsWith('amd_diary_')), hasLength(2));
+    // Meanwhile, on the first account: b deletes one and edits the other.
+    await b.store.delete(d1.id);
+    await b.store.save(DiaryInput(id: d2.id, day: day.addDays(1), title: '乙改過', body: DiaryBody.empty));
+    await b.sync.syncNow();
+    // a comes back to the first account.
+    await asOther.setDiariesOn(false);
+    await a.sync.setDiariesOn(true);
+    expect(await a.store.byId(d1.id), isNull, reason: 'deleted meanwhile: it doesn\'t come back');
+    expect((await a.store.byId(d2.id))!.title, '乙改過');
+    await b.sync.syncNow();
+    expect(await b.store.byId(d1.id), isNull);
+    expect((await b.store.byId(d2.id))!.title, '乙改過');
+    expect(cloud.files.values.where((f) => f.name.startsWith('amd_diary_')), hasLength(2), reason: 'nothing doubled');
   });
 
   // ── The two switches ──

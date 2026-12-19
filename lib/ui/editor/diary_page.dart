@@ -44,6 +44,10 @@ class DiaryPage extends ConsumerStatefulWidget {
   final String? diaryId;
   final DraftRow? resume;
 
+  /// How many times the draft timer has read what is being written (for tests: not when nothing changed).
+  @visibleForTesting
+  static int draftReads = 0;
+
   @override
   ConsumerState<DiaryPage> createState() => _DiaryPageState();
 }
@@ -74,6 +78,15 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   Mood? _baseMood;
   String? _lastDraftSig;
 
+  /// Something may have changed since the draft timer last looked. The timer reads (serializes) the whole
+  /// body only then: the 3 seconds stay, an open diary nobody types in costs nothing.
+  bool _draftDirty = false;
+  StreamSubscription<DocChange>? _bodyChanges;
+  String _titleSeen = '';
+
+  /// The app is in the background: no draft timer then (the draft was written on leaving).
+  bool _away = false;
+
   bool get _editing => _mode != _Mode.view;
 
   String get _draftKey => _mode == _Mode.edit ? Store.editDraftKey(_saved!.id) : Store.newDraftKey(_day);
@@ -82,7 +95,17 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final now = WidgetsBinding.instance.lifecycleState;
+    _away = now == AppLifecycleState.hidden || now == AppLifecycleState.paused;
+    _title.addListener(_titleChanged);
     _load();
+  }
+
+  void _titleChanged() {
+    // The listener also hears the cursor move; only a new text counts.
+    if (_title.text == _titleSeen) return;
+    _titleSeen = _title.text;
+    _draftDirty = true;
   }
 
   @override
@@ -90,6 +113,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     WidgetsBinding.instance.removeObserver(this);
     _draftTimer?.cancel();
     _typing?.cancel();
+    _bodyChanges?.cancel();
     _body?.dispose();
     _title.dispose();
     _focus.dispose();
@@ -99,8 +123,22 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Leaving the app (home button, a phone call): write the draft now rather than in 3 seconds.
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) _writeDraft();
+    switch (state) {
+      case AppLifecycleState.inactive:
+        // Leaving the app (home button, a phone call): write the draft now rather than in 3 seconds.
+        _writeDraft();
+      case AppLifecycleState.hidden || AppLifecycleState.paused:
+        _writeDraft();
+        // Nothing is typed in the background: no timer until the app is back.
+        _away = true;
+        _draftTimer?.cancel();
+        _draftTimer = null;
+      case AppLifecycleState.resumed:
+        _away = false;
+        if (_draftTimer == null) _startDraftTimer();
+      case AppLifecycleState.detached:
+        break;
+    }
   }
 
   // ── Fonts ────────────────────────────────────────
@@ -232,14 +270,22 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     _title.text = title;
     _body = controllerFor(body, readOnly: mode == _Mode.view);
     _watchTyping(_body!);
+    // Every change of the text, typed or not (a picture added, a format applied).
+    _bodyChanges?.cancel();
+    _bodyChanges = _body!.document.changes.listen((_) => _draftDirty = true);
     _baseTitle = _saved?.title ?? '';
     _baseBody = _saved?.body ?? DiaryBody.empty;
     _baseDay = _saved?.day ?? widget.day;
     _baseMood = _saved?.mood;
     _lastDraftSig = null;
-    _draftTimer?.cancel();
-    if (mode != _Mode.view) _draftTimer = Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft());
+    _draftDirty = true;
+    _startDraftTimer();
     if (mounted) setState(() {});
+  }
+
+  void _startDraftTimer() {
+    _draftTimer?.cancel();
+    _draftTimer = _editing && !_away ? Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft()) : null;
   }
 
   /// Asks to continue an unsaved draft for this diary, if there is one.
@@ -270,7 +316,9 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
   }
 
   Future<void> _writeDraft() async {
-    if (!_editing || _body == null || _saving) return;
+    if (!_editing || _body == null || _saving || !_draftDirty) return;
+    _draftDirty = false;
+    DiaryPage.draftReads++;
     final key = _draftKey;
     final body = _bodyNow;
     final sig = '$_day|${_mood?.code}|${_title.text}|$body';
@@ -365,6 +413,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
       return;
     }
     setState(() => _day = next);
+    _draftDirty = true;
   }
 
   Future<void> _addImage() async {
@@ -498,7 +547,12 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
                               ),
                             ),
                             const SizedBox(width: 8),
-                            MoodPicker(mood: _mood, onChanged: (m) => setState(() => _mood = m)),
+                            MoodPicker(
+                                mood: _mood,
+                                onChanged: (m) => setState(() {
+                                      _mood = m;
+                                      _draftDirty = true;
+                                    })),
                           ])
                         : Padding(
                             padding: const EdgeInsets.symmetric(vertical: 12),

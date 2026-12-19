@@ -21,7 +21,7 @@ import '../core/log.dart';
 /// clean up. Only things inside the cache folder are ever removed, and Android may clear that folder
 /// at any time anyway; the user's own file is never touched.
 ///
-/// The two layouts are the plugins' own (android_file_picker 2.2.2, image_picker_android 0.8.13):
+/// The two layouts are the plugins' own (android_file_picker 2.4.1, image_picker_android 0.8.13):
 /// check them when upgrading either.
 class CacheLeftovers {
   const CacheLeftovers([this._cache]);

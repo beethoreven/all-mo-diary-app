@@ -116,10 +116,17 @@ class SyncEngine extends ChangeNotifier {
     this._retryPause = const Duration(seconds: 2),
     this._patience = Timing.exportPatience,
     this.onLongWork,
+    bool Function()? inFront,
   })  : _cloud = cloud, // ignore: prefer_initializing_formals
-        _onWifi = onWifi ?? _always;
+        _onWifi = onWifi ?? _always,
+        _inFront = inFront ?? _yes;
 
   static Future<bool> _always() async => true;
+  static bool _yes() => true;
+
+  /// Whether the app is in front. The retry after a failure waits for that: returning to the app syncs
+  /// anyway, and in the background a pass would only use the battery and the network.
+  final bool Function() _inFront;
 
   /// Whether the phone is on Wi‑Fi now (network.dart). Only asked when
   /// 「只在 Wi‑Fi 上傳圖片與影片」 is on and there is something to upload.
@@ -162,6 +169,31 @@ class SyncEngine extends ChangeNotifier {
   SyncState state = SyncState.idle;
   String? lastError;
   bool _again = false;
+
+  /// This pass found the cloud changing under it and asked for another itself ([_againForCloud]).
+  bool _cloudMoved = false;
+
+  /// Somebody asked for a pass while this one ran (a diary saved, a switch turned): that one always runs.
+  bool _askedMeanwhile = false;
+
+  /// Passes in a row that asked for another themselves. A file that always reads as changed (broken, or
+  /// written by something else) would otherwise keep the sync going round for as long as the app is open.
+  int _cloudMovedRuns = 0;
+  static const _cloudMovedMost = 3;
+
+  /// Another pass, because the cloud changed while this one ran.
+  void _againForCloud() {
+    _again = true;
+    _cloudMoved = true;
+  }
+
+  /// The Drive folders' ids as last looked up, by path: not asked again on every pass. Gone when the
+  /// folder turns out to be in the trash or deleted, and with another account.
+  final Map<String, String> _folders = {};
+
+  Future<String> _folder(CloudStore cloud, List<String> path) async =>
+      _folders[path.join('/')] ??= await cloud.folder(path);
+
   DateTime? _lastRun;
   Timer? _retry;
   int _retries = 0;
@@ -378,6 +410,7 @@ class SyncEngine extends ChangeNotifier {
     }
     // Another account's Drive: forget where images and videos were stored there; they upload again.
     if (previous != user.sub) {
+      _folders.clear();
       await store.forgetMediaCloud();
       await store.forgetSynced();
       await store.setSetting(SyncKeys.reconciledDay, null);
@@ -422,9 +455,12 @@ class SyncEngine extends ChangeNotifier {
     // Taken before the first await, so two callers can't both start a pass.
     if (_held) {
       _again = true;
+      _askedMeanwhile = true;
       return;
     }
     _held = true;
+    _cloudMoved = false;
+    _askedMeanwhile = false;
     try {
       final diaries = await diariesOn, media = await mediaOn;
       final user = auth.user;
@@ -436,7 +472,7 @@ class SyncEngine extends ChangeNotifier {
         return;
       }
       if (await store.getSetting(SyncKeys.account) != user.sub) {
-        _fail('目前登入的帳號跟雲端同步的帳號不同。請換回原本的帳號，或把雲端同步關掉再打開，改用這個帳號。');
+        await _fail('目前登入的帳號跟雲端同步的帳號不同。請換回原本的帳號，或把雲端同步關掉再打開，改用這個帳號。');
         return;
       }
       state = SyncState.running;
@@ -456,20 +492,27 @@ class SyncEngine extends ChangeNotifier {
         if (known.all || !diaries) await _reconcile(cloud, known, media: media, now: interactive);
         state = SyncState.ok;
         lastError = null;
-        _retries = 0;
+        // Not while the cloud keeps changing under the passes: the retries are what is left then, and
+        // their limit must hold (see the end of syncNow).
+        if (!_cloudMoved) {
+          _retries = 0;
+          // A retry still waiting has nothing left to do.
+          _retry?.cancel();
+          _retry = null;
+        }
         await store.setSetting(SyncKeys.lastOk, '${DateTime.now().millisecondsSinceEpoch}');
         await store.setSetting(SyncKeys.lastError, null);
         AppLog.info('sync.ok');
       } on DriveNotAuthorized {
-        _fail('需要雲端硬碟的權限，請到 App 設定按「現在同步」');
+        await _fail('需要雲端硬碟的權限，請到 App 設定按「現在同步」');
       } on NotSignedIn {
-        _fail('請先用 Google 帳號登入');
+        await _fail('請先用 Google 帳號登入');
       } on CloudError catch (e) {
-        _fail(e.message);
+        await _fail(e.message);
         _scheduleRetry();
       } catch (e, st) {
         AppLog.error('sync.error', e, st);
-        _fail('同步沒有成功，稍後會自動重試');
+        await _fail('同步沒有成功，稍後會自動重試');
         _scheduleRetry();
       } finally {
         if (state == SyncState.running) state = SyncState.error;
@@ -478,18 +521,35 @@ class SyncEngine extends ChangeNotifier {
       _release();
       notifyListeners();
     }
-    if (_again) {
-      _again = false;
-      await syncNow();
+    if (!_again) {
+      _cloudMovedRuns = 0;
+      return;
     }
+    if (!_cloudMoved || _askedMeanwhile) {
+      _cloudMovedRuns = 0;
+    } else if (++_cloudMovedRuns > _cloudMovedMost) {
+      // Not at once again: the retry, a later return to the app or the next change will.
+      _again = false;
+      _cloudMovedRuns = 0;
+      AppLog.warn('sync.again_stopped');
+      _scheduleRetry();
+      return;
+    }
+    _again = false;
+    await syncNow();
   }
 
-  void _fail(String message) {
+  Future<void> _fail(String message) async {
     state = SyncState.error;
     lastError = message;
-    unawaited(store.setSetting(SyncKeys.lastError, message));
     AppLog.warn('sync.failed');
     notifyListeners();
+    // Waited for: the pass isn't over until what it says is stored.
+    try {
+      await store.setSetting(SyncKeys.lastError, message);
+    } catch (e) {
+      AppLog.warn('sync.error_not_stored', {'type': e.runtimeType.toString()});
+    }
   }
 
   /// Every 5 minutes after a failure, at most 10 times per half day, while the app is open.
@@ -500,7 +560,9 @@ class SyncEngine extends ChangeNotifier {
     }
     if (_retries >= Timing.syncRetriesPerHalfDay || (_retry?.isActive ?? false)) return;
     _retries++;
-    _retry = Timer(Timing.syncRetryInterval, () => unawaited(syncNow()));
+    _retry = Timer(Timing.syncRetryInterval, () {
+      if (_inFront()) unawaited(syncNow());
+    });
   }
 
   @override
@@ -548,11 +610,19 @@ class SyncEngine extends ChangeNotifier {
     final cloudDiaries = <String, CloudFile>{};
     CloudFile? profile;
     for (final f in files) {
-      if (f.name == _profileName) profile = f;
+      if (f.name == _profileName) profile = _newer(profile, f);
       if (f.name.startsWith(_diaryPrefix) && f.name.endsWith('.json')) {
-        cloudDiaries[f.name.substring(_diaryPrefix.length, f.name.length - 5)] = f;
+        final id = f.name.substring(_diaryPrefix.length, f.name.length - 5);
+        cloudDiaries[id] = _newer(cloudDiaries[id], f);
       }
     }
+    // The files no phone reads any more (see _newer).
+    final doubles = [
+      for (final f in files)
+        if (!identical(f, profile) && !cloudDiaries.values.any((kept) => identical(kept, f)) &&
+            (f.name == _profileName || f.name.startsWith(_diaryPrefix) && f.name.endsWith('.json')))
+          f,
+    ];
     final local = {for (final r in await store.allDiaryRows()) r.id: r};
     final refetch = await store.getSetting(SyncKeys.refetchDiaries) == '1';
     var down = 0, up = 0, skipped = 0, all = true;
@@ -581,7 +651,7 @@ class SyncEngine extends ChangeNotifier {
           down++;
         case Applied.changedHere:
           all = false;
-          _again = true;
+          _againForCloud();
         case Applied.dayTaken:
           skipped++;
           elsewhere.addAll(DiaryBody.mediaIds(remote.body));
@@ -608,36 +678,93 @@ class SyncEngine extends ChangeNotifier {
       if ((int.tryParse(now?.props['u'] ?? '') ?? -1) > r.updatedAt) {
         all = false;
         // Not when it was newer from the start and couldn't be taken above: it would never end.
-        if (now!.props['u'] != existing!.props['u']) _again = true;
+        if (now!.props['u'] != existing!.props['u']) _againForCloud();
         continue;
       }
       final bytes = Uint8List.fromList(utf8.encode(jsonEncode(_encode(r))));
+      final props = _props(r);
       if (now == null) {
-        await cloud.createAppData('$_diaryPrefix${r.id}.json', bytes, props: _props(r));
+        await cloud.createAppData('$_diaryPrefix${r.id}.json', bytes, props: props);
       } else {
-        await cloud.updateAppData(now.id, bytes, props: _props(r));
+        await cloud.updateAppData(now.id, bytes, props: props);
+        // ★ Drive can't make a write wait for the version read just before: another phone may have written
+        //   between the two. When that write came after this one, the cloud has its version, not this one;
+        //   this one is not taken as sent, so the next pass settles it by the newer change: brings that one
+        //   in, or sends this one again. Not covered: the other phone wrote and looked again before this
+        //   write, all between this phone's check and its write. Then this write replaces it unseen. The look
+        //   narrows the window, no more.
+        final after = await cloud.metadata(now.id);
+        if (after == null || props.entries.any((e) => after.props[e.key] != e.value)) {
+          all = false;
+          _againForCloud();
+          continue;
+        }
       }
       await store.markClean(r.id, r.updatedAt);
       up++;
     }
     await store.noteAllSynced();
     await _syncProfile(cloud, profile);
+    await _dropDoubles(cloud, doubles);
     if (refetch) await store.deleteSetting(SyncKeys.refetchDiaries);
     AppLog.info('sync.diaries', {'down': down, 'up': up, 'skipped': skipped, if (refetch) 'refetch': true});
     return _Known(all: all, elsewhere: elsewhere);
   }
 
+  /// Of two files of the same name (two phones sent it as new at the same moment): the one with the newer
+  /// change, so every phone reads, and writes to, the same one whatever order Drive lists them in. The
+  /// other one holds the change that lost (newer wins), and goes at the end of the pass ([_dropDoubles]).
+  static CloudFile _newer(CloudFile? had, CloudFile f) {
+    if (had == null) return f;
+    int at(CloudFile x) => int.tryParse(x.props['u'] ?? '') ?? -1;
+    final d = at(f) - at(had);
+    if (d != 0) return d > 0 ? f : had;
+    // The same time: any rule all phones share.
+    return f.id.compareTo(had.id) > 0 ? f : had;
+  }
+
+  /// Deletes the files that lost to another of the same name ([_newer]). Nothing reads them, and a diary
+  /// deleted since must not keep its text there (the tombstone went to the other one).
+  ///
+  /// Asked again right before each goes: one written since the listing (a phone that hadn't seen the other
+  /// yet) is left for the next pass to judge. Best effort: one that can't go now is tried again next time.
+  Future<void> _dropDoubles(CloudStore cloud, List<CloudFile> doubles) async {
+    for (final f in doubles) {
+      try {
+        final now = await cloud.metadata(f.id);
+        if (now == null || now.props['u'] != f.props['u']) continue;
+        await cloud.delete(f.id);
+        // The change in it lost to the other file's (newer wins): a trace, never the text.
+        AppLog.warn('sync.double_dropped', {'profile': f.name == _profileName});
+      } on CloudError catch (e) {
+        if (e.kind == 'network') rethrow;
+        AppLog.warn('sync.double_not_dropped', {'kind': e.kind});
+      }
+    }
+  }
+
   /// The user name (synced with the diaries). The newer change wins.
+  ///
+  /// ★ A name saved on this phone while the file comes down or goes up must not be lost: what comes down
+  ///   is only written when the name's time here is still the one read at the start, and what went up
+  ///   only counts as sent when it is.
   Future<void> _syncProfile(CloudStore cloud, CloudFile? profile) async {
     final name = await store.getSetting(Keys.userName);
-    final mineAt = int.tryParse(await store.getSetting(SyncKeys.profileUpdatedAt) ?? '') ?? 0;
+    final mineAtText = await store.getSetting(SyncKeys.profileUpdatedAt);
+    final mineAt = int.tryParse(mineAtText ?? '') ?? 0;
     final cloudAt = int.tryParse(profile?.props['u'] ?? '') ?? -1;
     if (profile != null && cloudAt > mineAt) {
       final m = (jsonDecode(utf8.decode(await cloud.readAppData(profile.id))) as Map).cast<String, Object?>();
       final cloudName = m['user_name'];
       if (cloudName is String && cloudName.trim().isNotEmpty) {
-        await store.setSetting(Keys.userName, cloudName);
-        await store.setSetting(SyncKeys.profileUpdatedAt, '$cloudAt');
+        final taken = await store.db.transaction(() async {
+          if (await store.getSetting(SyncKeys.profileUpdatedAt) != mineAtText) return false;
+          await store.setSetting(Keys.userName, cloudName);
+          await store.setSetting(SyncKeys.profileUpdatedAt, '$cloudAt');
+          return true;
+        });
+        // Saved here meanwhile: that one is newer, and goes up with the next pass.
+        if (!taken) _again = true;
       }
     } else if (name != null && (profile == null || cloudAt < mineAt)) {
       final at = mineAt == 0 ? TimeRules.nowMs() : mineAt;
@@ -647,7 +774,12 @@ class SyncEngine extends ChangeNotifier {
       } else {
         await cloud.updateAppData(profile.id, bytes, props: {'u': '$at'});
       }
-      await store.setSetting(SyncKeys.profileUpdatedAt, '$at');
+      final sent = await store.db.transaction(() async {
+        if (await store.getSetting(SyncKeys.profileUpdatedAt) != mineAtText) return false;
+        await store.setSetting(SyncKeys.profileUpdatedAt, '$at');
+        return true;
+      });
+      if (!sent) _again = true;
     }
   }
 
@@ -665,6 +797,12 @@ class SyncEngine extends ChangeNotifier {
     final named = await cloud.findByName('$id.${kind.ext}');
     if (named != null && known != null) await store.setMediaCloud(id, fileId: named.id, md5: named.md5);
     return named;
+  }
+
+  /// Whether the cloud has [file] itself: a copy that tells its MD5, and the same one.
+  Future<bool> _sameInCloud(CloudStore cloud, String id, MediaKind kind, File file) async {
+    final copy = await _cloudCopy(cloud, id, kind);
+    return copy != null && copy.md5 != null && copy.md5 == await _md5Of(file);
   }
 
   /// Ends the cached files nobody has looked at for a while (Store.dueCached), all of them. Never throws:
@@ -689,7 +827,9 @@ class SyncEngine extends ChangeNotifier {
     await together(due, imageUploadsAtOnce, (file) async {
       final (id, kind) = file;
       try {
-        final needless = !used.containsKey(id) || await _cloudCopy(cloud, id, kind) != null;
+        // ★ The cloud's copy must be this one, as when the phone's own goes (_freeLocal): a copy of the same
+        //   name that is another file, or tells no MD5, would leave no copy of this one anywhere.
+        final needless = !used.containsKey(id) || await _sameInCloud(cloud, id, kind, store.cachedMediaFile(id, kind));
         // Looked at only now: asking took a while, and it may have been opened meanwhile.
         if (playing.contains(id) || !await store.isDue(id, kind)) return;
         if (needless) {
@@ -715,7 +855,7 @@ class SyncEngine extends ChangeNotifier {
     await store.recordLocalFiles();
     // 「全心日記/圖片」 has always been created by the first pass. 「全心日記/影片」 is only created once
     // there is a video to put in it, so a user without videos gets no empty folder.
-    final folders = <MediaKind, String>{MediaKind.image: await cloud.folder(imageFolder)};
+    await _folder(cloud, imageFolder);
     final used = await store.usedMediaIds();
     final uploaded = {for (final k in MediaKind.values) k: 0};
     final toUpload = {for (final k in MediaKind.values) k: <MediaRow>[]};
@@ -762,10 +902,9 @@ class SyncEngine extends ChangeNotifier {
       for (final kind in MediaKind.values) {
         final rows = toUpload[kind]!;
         if (rows.isEmpty || hold) continue;
-        final folder = folders[kind] ??= await cloud.folder(folderOf(kind));
         await together(rows, kind == MediaKind.image ? imageUploadsAtOnce : 1, (row) async {
           try {
-            if (await _upload(cloud, folder, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
+            if (await _upload(cloud, row, free: free)) uploaded[kind] = uploaded[kind]! + 1;
             gone++;
             tell();
           } catch (_) {
@@ -804,7 +943,7 @@ class SyncEngine extends ChangeNotifier {
 
   /// Uploads the phone's copy, then frees it. false when there was nothing to upload or the upload
   /// was thrown away.
-  Future<bool> _upload(CloudStore cloud, String folder, MediaRow row, {required bool free}) async {
+  Future<bool> _upload(CloudStore cloud, MediaRow row, {required bool free}) async {
     final kind = MediaKind.of(row.kind);
     final file = store.mediaFile(row.id, kind);
     if (!await file.exists()) return false;
@@ -825,12 +964,7 @@ class SyncEngine extends ChangeNotifier {
     //   next time: no synced diary would ever have had it, and nobody would clear it from the cloud. Noted
     //   before it goes: the cloud may get it without this phone hearing so.
     if (await diariesOn) await store.noteSynced([row.id]);
-    final uploaded = await cloud.upload(folder, '${row.id}.${kind.ext}', file, kind.mime);
-    if (uploaded.trashed) {
-      // The folder went to the trash while this pass was running, and everything put into it with it.
-      // The pass ends here; the next one looks for the folder again and makes a new one.
-      throw const CloudError('folder_trashed', _folderTrashed);
-    }
+    final uploaded = await _uploadInto(cloud, kind, '${row.id}.${kind.ext}', file);
     if (uploaded.md5 != null && uploaded.md5 != md5Local) {
       // Corrupted on the way (or the file changed while uploading): remove the bad copy, keep ours,
       // try again next time.
@@ -846,6 +980,41 @@ class SyncEngine extends ChangeNotifier {
     }
     if (free) await _freeLocal(row.id, kind, uploaded.md5);
     return true;
+  }
+
+  /// Uploads [file] into its folder. When the folder turns out to be gone (deleted for good, or in the trash,
+  /// which takes what is put into it along) since it was looked up, it is looked up (and made) again and the
+  /// file goes there, once, in this same pass.
+  Future<CloudFile> _uploadInto(CloudStore cloud, MediaKind kind, String name, File file) async {
+    final path = folderOf(kind), key = path.join('/');
+    for (var again = false;; again = true) {
+      final folder = await _folder(cloud, path);
+      // Forgotten only while it is still the one looked up: an upload alongside may have found the new one.
+      void forget() {
+        if (_folders[key] == folder) _folders.remove(key);
+      }
+
+      final CloudFile uploaded;
+      try {
+        uploaded = await cloud.upload(folder, name, file, kind.mime);
+      } on CloudError catch (e) {
+        if (e.kind != 'not_found') rethrow;
+        forget();
+        AppLog.warn('sync.folder_gone', {'again': again});
+        if (again) rethrow;
+        continue;
+      }
+      if (!uploaded.trashed) return uploaded;
+      forget();
+      AppLog.warn('sync.folder_trashed', {'again': again});
+      // The copy that went into the trash with the folder: just made here, and no one else's.
+      try {
+        await cloud.delete(uploaded.id);
+      } on CloudError catch (e) {
+        if (e.kind == 'network') rethrow;
+      }
+      if (again) throw const CloudError('folder_trashed', _folderTrashed);
+    }
   }
 
   static const _folderTrashed = '雲端硬碟的「全心日記」資料夾在垃圾桶裡，之前上傳的圖片與影片只剩那裡的一份。請到雲端硬碟的垃圾桶把它還原';
@@ -864,8 +1033,7 @@ class SyncEngine extends ChangeNotifier {
       await store.forgetMediaCloud(row.id);
       return false;
     }
-    await _freeLocal(row.id, kind, copy.md5);
-    return true;
+    return _freeLocal(row.id, kind, copy.md5);
   }
 
   /// Gives up the phone's own file (Store.giveUpOwn), and only when [cloudMd5] — what the cloud itself
@@ -873,16 +1041,29 @@ class SyncEngine extends ChangeNotifier {
   ///
   /// ★ The cloud's copy is the only one from here on. Nothing reported means nothing was checked: the
   ///   phone's copy stays, and the next pass asks again (_freeIfInCloud).
-  Future<void> _freeLocal(String id, MediaKind kind, String? cloudMd5) async {
+  ///
+  /// false when the cloud's copy turned out to be another file: then the phone's is to go up.
+  Future<bool> _freeLocal(String id, MediaKind kind, String? cloudMd5) async {
     final file = store.mediaFile(id, kind);
-    if (!await file.exists()) return store.setMediaLocal(id, false);
-    if (cloudMd5 == null || await _md5Of(file) != cloudMd5) {
-      AppLog.warn('sync.media_kept', {'kind': kind.code, 'checked': cloudMd5 != null});
-      return;
+    if (!await file.exists()) {
+      await store.setMediaLocal(id, false);
+      return true;
+    }
+    if (cloudMd5 == null) {
+      AppLog.warn('sync.media_kept', {'kind': kind.code, 'checked': false});
+      return true;
+    }
+    if (await _md5Of(file) != cloudMd5) {
+      // The cloud's file is another one (one of the same name, or damaged): the phone's goes up again, as
+      // when a cached one is found so (_endDue). Kept until then.
+      AppLog.warn('sync.media_kept', {'kind': kind.code, 'checked': true});
+      await store.forgetMediaCloud(id);
+      return false;
     }
     // Moving about in a video reads its file again. It goes with a later pass.
-    if (playing.contains(id)) return;
+    if (playing.contains(id)) return true;
     await store.giveUpOwn(id, kind);
+    return true;
   }
 
   // ── In step with the diaries ───────────────────────────────
@@ -977,7 +1158,7 @@ class SyncEngine extends ChangeNotifier {
         await store.deleteMediaRow(row.id);
       }
     }
-    if (again > 0) _again = true;
+    if (again > 0) _againForCloud();
     AppLog.info('sync.reconciled', {'cleared': cleared, 'restored': restored, 'again': again});
     if (folderTrashed) throw const CloudError('folder_trashed', _folderTrashed);
     await store.setSetting(SyncKeys.reconciledDay, today);

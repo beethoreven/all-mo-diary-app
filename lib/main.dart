@@ -58,8 +58,8 @@ Future<void> main() async {
   // Files that earlier runs left behind. Not awaited: start-up doesn't wait.
   final housekeeping = Housekeeping(store: store, fonts: fonts, diagnostics: diagnostics);
   unawaited(housekeeping.onStart());
-  // Restores the remembered account and pass from the database; never asks Google for a silent
-  // sign-in (that fails on real phones and shows an account picker).
+  // Restores the remembered account (database) and pass (no-backup folder); never asks Google for a
+  // silent sign-in (that fails on real phones and shows an account picker).
   final auth = createAuthService(store);
   await auth.init();
   runApp(ProviderScope(

@@ -28,9 +28,16 @@ class FakeCloud implements CloudStore {
   /// Listings wait for this (when set): lets a test hold a sync pass open.
   Future<void> Function()? beforeList;
 
+  /// How many times the hidden area was listed (one per pass over the diaries).
+  int listings = 0;
+
+  /// What happens right before a file in the hidden area is written (by its name), and right after.
+  Future<void> Function(String name)? beforeWrite, afterWrite;
+
   @override
   Future<List<CloudFile>> listAppData(String namePrefix) async {
     _check();
+    listings++;
     await beforeList?.call();
     return [
       for (final e in files.entries)
@@ -50,8 +57,10 @@ class FakeCloud implements CloudStore {
   @override
   Future<CloudFile> createAppData(String name, Uint8List bytes, {Map<String, String> props = const {}}) async {
     _check();
+    await beforeWrite?.call(name);
     final id = _id();
     files[id] = FakeEntry(name, bytes, Map.of(props), appData: true);
+    await afterWrite?.call(name);
     return files[id]!.toCloud(id);
   }
 
@@ -60,19 +69,30 @@ class FakeCloud implements CloudStore {
     _check();
     final e = files[fileId];
     if (e == null) throw const CloudError('not_found', 'not found');
+    await beforeWrite?.call(e.name);
     e.bytes = bytes;
     e.props.addAll(props);
-    return e.toCloud(fileId);
+    // What the writer is told is what it wrote, whatever comes after.
+    final told = e.toCloud(fileId);
+    await afterWrite?.call(e.name);
+    return told;
   }
 
   /// Folders created so far.
   final Set<String> folders = {};
 
+  /// How many times a folder was looked up.
+  int folderLookups = 0;
+
+  /// Folders the user deleted for good: uploading into one fails as Drive's "not found".
+  final Set<String> goneFolders = {};
+
   @override
   Future<String> folder(List<String> path) async {
     _check();
+    folderLookups++;
     var id = 'folder:${path.join('/')}';
-    while (trashedFolders.contains(id)) {
+    while (trashedFolders.contains(id) || goneFolders.contains(id)) {
       id = '$id (new)';
     }
     folders.add(id);
@@ -136,6 +156,7 @@ class FakeCloud implements CloudStore {
       void Function(int sent, int total)? onProgress,
       void Function(bool broken)? onBreak}) async {
     _check();
+    if (goneFolders.contains(folderId)) throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
     _uploading++;
     if (_uploading > mostUploadsAtOnce) mostUploadsAtOnce = _uploading;
     try {

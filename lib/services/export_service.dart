@@ -522,16 +522,38 @@ class ExportService {
       imageCount += broughtIn.where((m) => m.$2 == MediaKind.image).length;
       videoCount += broughtIn.where((m) => m.$2 == MediaKind.video).length;
       // Replacing is one step: the phone's diary is never deleted without the imported one taking its day.
-      await store.db.transaction(() async {
-        if (replacing) await store.tombstone(onDay.id);
+      // ★ Read again and written in one: the sync may have brought this diary in, a newer version of it, or
+      //   another diary for this day while the files came in. A newer version stays; a diary on this day
+      //   that the user wasn't asked about is kept (one diary a day).
+      final outcome = await store.db.transaction(() async {
+        final mineNow = await store.byId(id);
+        if (mineNow != null && mineNow.updatedAt >= updated) return _Imported.skipped;
+        final onDayNow = await store.diaryOn(Day.parse(dayText));
+        final replacingNow = onDayNow != null && onDayNow.id != id;
+        // Replaced only when it is still the very diary the user was asked about.
+        if (replacingNow && (conflict == ImportConflict.keepPhone || onDay == null || onDayNow.id != onDay.id)) {
+          return _Imported.kept;
+        }
+        if (replacingNow) await store.tombstone(onDayNow.id);
         // toCompanion(false): null columns (no mood) overwrite too.
         await store.db.into(store.db.diaries).insertOnConflictUpdate(row.toCompanion(false));
+        return replacingNow ? _Imported.replaced : _Imported.added;
       });
+      switch (outcome) {
+        case _Imported.skipped:
+          continue;
+        case _Imported.kept:
+          kept++;
+          continue;
+        case _Imported.replaced:
+          replaced++;
+        case _Imported.added:
+          added++;
+      }
       // Only now that a diary uses them: until then their being new keeps them (Store.cleanupMedia).
       for (final (mediaId, kind) in broughtIn) {
         await store.markUnseen(mediaId, kind);
       }
-      replacing ? replaced++ : added++;
     }
     // Images and videos of replaced diaries are no longer used. They go with the next saved diary or the
     // next start, not now: a diary may be open for editing meanwhile (Store.cleanupMedia).
@@ -566,3 +588,6 @@ class ExportService {
     return true;
   }
 }
+
+/// What became of one imported diary (ExportService.apply).
+enum _Imported { added, replaced, kept, skipped }

@@ -28,7 +28,7 @@ enum FeedbackKind {
 }
 
 class FeedbackDraft {
-  FeedbackDraft({required this.kind, required this.description, required this.body, required this.items});
+  FeedbackDraft({required this.kind, required this.description, required this.body, required this.items, this.sub});
 
   final FeedbackKind kind;
   final String description;
@@ -40,6 +40,9 @@ class FeedbackDraft {
   final List<(String, String)> items;
 
   String get id => body['id'] as String;
+
+  /// Whose it is: the account signed in when it was written, whoever is signed in once it is queued.
+  final String? sub;
 }
 
 class FeedbackOutcome {
@@ -58,6 +61,8 @@ class FeedbackOutcome {
 /// - 按「送出」後先顯示確認畫面,使用者按「確認送出」才送。
 /// - 送出失敗:連同凍結的快照放進待送清單,之後每次開 App 自動重送(每天最多 5 次),
 ///   最多保留 30 天;每天最多送出 3 則(和伺服器一致)。
+/// - ★ 待送的每一則記著是哪個帳號寫的(sub)。後端用通行證的 Email 當寄件人,所以重送時帳號不同
+///   (登出後換人登入、重新登入時選了別的帳號)就丟掉,不能用別人的 Email 送出;登出時整個清單清空。
 class FeedbackService {
   FeedbackService({
     required this.store,
@@ -90,7 +95,17 @@ class FeedbackService {
   static const _retryDayKey = 'feedback_retry_day';
   static const _retryCountKey = 'feedback_retry_count';
 
-  Directory get _queueDir => Directory(p.join(diagnostics.noBackupDir, 'feedback_queue'));
+  Directory get _queueDir => _queueIn(diagnostics.noBackupDir);
+
+  static Directory _queueIn(String noBackupDir) => Directory(p.join(noBackupDir, 'feedback_queue'));
+
+  /// 登出時:這個帳號還沒送出的意見回饋全部丟掉(AuthService.onSignedOut)。
+  static Future<void> dropQueue(String noBackupDir) async {
+    final dir = _queueIn(noBackupDir);
+    if (!await dir.exists()) return;
+    await dir.delete(recursive: true);
+    AppLog.info('feedback.queue_dropped');
+  }
 
   Future<int> usedToday() async {
     final today = '${TimeRules.today()}';
@@ -200,7 +215,7 @@ class FeedbackService {
         ('記錄檔', '最近 7 天的使用記錄與當機資訊，壓縮後 ${(logBytes / 1024).toStringAsFixed(1)} KB；不含日記的標題與內容'),
       ],
     ];
-    return FeedbackDraft(kind: kind, description: description, body: body, items: items);
+    return FeedbackDraft(kind: kind, description: description, body: body, items: items, sub: auth.user?.sub);
   }
 
   /// 記錄檔、logcat 摘錄、上次結束原因,壓縮後 ≤ 1 MB(超過就從最舊的記錄開始捨棄)。
@@ -252,22 +267,24 @@ class FeedbackService {
       return FeedbackOutcome(id: res['id'] as String? ?? draft.id, sent: true);
     } on ApiError catch (e) {
       if (e.isNetwork || e.isNotReady || e.status >= 500) {
-        await _enqueue(draft.body);
+        await _enqueue(draft.body, draft.sub);
         await _countOne();
         return FeedbackOutcome(id: draft.id, sent: false);
       }
       rethrow;
     } on NotSignedIn {
-      await _enqueue(draft.body);
+      await _enqueue(draft.body, draft.sub);
       await _countOne();
       return FeedbackOutcome(id: draft.id, sent: false);
     }
   }
 
-  Future<void> _enqueue(Map<String, Object?> body) async {
+  Future<void> _enqueue(Map<String, Object?> body, String? sub) async {
     await _queueDir.create(recursive: true);
     final f = File(p.join(_queueDir.path, '${body['id']}.json'));
-    await f.writeAsString(jsonEncode({'queued_at': DateTime.now().millisecondsSinceEpoch, 'body': body}), flush: true);
+    await f.writeAsString(
+        jsonEncode({'queued_at': DateTime.now().millisecondsSinceEpoch, 'sub': sub, 'body': body}),
+        flush: true);
     AppLog.info('feedback.queued');
   }
 
@@ -291,6 +308,14 @@ class FeedbackService {
         await f.delete();
         expired++;
         AppLog.info('feedback.expired');
+        continue;
+      }
+      // 別的帳號寫的(或 2.3.2 以前放進來、不知道是誰的):不能用現在這個帳號的 Email 送出。
+      // 沒登入時先留著:登出會清空清單,這時多半是還沒讀回帳號。
+      final user = auth.user;
+      if (user != null && item['sub'] != user.sub) {
+        await f.delete();
+        AppLog.info('feedback.dropped_other_account');
         continue;
       }
       // 登入已過期時先不重送(一定失敗,還會用掉今天的次數);重新登入之後會繼續。

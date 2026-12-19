@@ -22,8 +22,11 @@ import 'text_pages.dart' show openLink;
 /// Saves a new user name and stamps when it changed, so the newer name wins in the cloud.
 Future<void> saveUserName(WidgetRef ref, String name) async {
   final store = ref.read(storeProvider);
-  await store.setSetting(Keys.userName, name);
-  await store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs()}');
+  // In one: the sync looks at the time to tell whether the name changed while it ran.
+  await store.db.transaction(() async {
+    await store.setSetting(Keys.userName, name);
+    await store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs()}');
+  });
   await ref.read(syncEngineProvider).syncNow();
 }
 

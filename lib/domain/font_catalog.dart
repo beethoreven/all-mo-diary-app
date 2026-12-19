@@ -1,5 +1,28 @@
 import 'dart:convert';
 
+/// Where a font may be downloaded from. The address comes from the backend with the font list, and so
+/// does the hash it is checked against: a compromised backend or database could otherwise make every
+/// phone download a file of its choosing and hand it to the font parser. Only the fonts repository's
+/// release for this app passes (router-backend apps/all_mo_diary/github_release.py uploads to the
+/// release tagged "all-mo-diary" of the repo in ALL_MO_DIARY__FONTS_REPO, beethoreven/general-fonts).
+/// GitHub answers such an address with a redirect to its file host; that is followed as usual.
+abstract final class FontLinks {
+  static const release = '/beethoreven/general-fonts/releases/download/all-mo-diary/';
+
+  /// Judges the address exactly as it is downloaded (FontManager): not a tidied copy of it.
+  static bool allowed(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https' || uri.hasPort || uri.userInfo.isNotEmpty) return false;
+    if (uri.host.toLowerCase() != 'github.com' || uri.hasQuery || uri.hasFragment) return false;
+    final segments = uri.pathSegments;
+    if (segments.any((s) => s.isEmpty || s == '.' || s == '..' || s.contains('/'))) return false;
+    // One file name right under the release; GitHub's owner and repo names ignore case.
+    final path = uri.path;
+    final cut = path.lastIndexOf('/') + 1;
+    return path.substring(0, cut).toLowerCase() == release && cut < path.length;
+  }
+}
+
 /// One font from the published font list (backend apps/all_mo_diary/fonts.py → daily check).
 class FontInfo {
   const FontInfo({
@@ -37,6 +60,9 @@ class FontInfo {
   /// Size on the phone once installed (shown next to each font).
   final int fontBytes;
   final String fontSha256;
+
+  /// Can be installed: not switched off, and from where fonts may come ([FontLinks]).
+  bool get installable => !disabled && FontLinks.allowed(downloadUrl);
 
   /// The family name used in diaries (Quill's font attribute) and with Flutter's FontLoader.
   String get family => 'amdfont$id';

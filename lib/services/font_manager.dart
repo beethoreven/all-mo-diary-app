@@ -66,7 +66,10 @@ class FontManager extends ChangeNotifier {
   }
 
   Future<void> install(FontInfo f) {
-    if (f.disabled || f.downloadUrl.isEmpty) return Future.error(const FontProblem('這個字體目前不能安裝'));
+    if (!f.installable) {
+      if (!f.disabled && f.downloadUrl.isNotEmpty) AppLog.warn('font.url_refused', {'font': f.id});
+      return Future.error(const FontProblem('這個字體目前不能安裝'));
+    }
     final running = _installs[f.id];
     if (running != null) return running;
     // ★ Block body: an arrow returning _installs.remove(...) would return this very future, which

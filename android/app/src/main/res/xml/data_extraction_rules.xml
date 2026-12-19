@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 12+ auto-backup and device-transfer rules; same content as backup_rules.xml. -->
+<!-- Android 12+ auto-backup and device-transfer rules; same content as backup_rules.xml (see there what is
+     left out on purpose: the app pass, kept in no_backup/, goes neither to the cloud nor to a new phone). -->
 <data-extraction-rules>
     <cloud-backup>
         <include domain="file" path="db/" />

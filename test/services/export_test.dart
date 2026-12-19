@@ -589,6 +589,71 @@ void main() {
     expect(await taken.exists(), isTrue);
   });
 
+  group('the sync brings a diary in while it is being imported', () {
+    late _Meanwhile store;
+    late ExportService export;
+    late Directory empty;
+
+    setUp(() async {
+      store = _Meanwhile(AppDb(NativeDatabase.memory()), imagesDir: Directory('${a.dir.path}/m_images'));
+      empty = Directory('${a.dir.path}/empty')..createSync();
+      export = ExportService(
+          store: store,
+          sync: a.sync,
+          appVersion: () => '0.1.0',
+          cloud: ({required interactive}) => cloud,
+          api: a.api,
+          keepAwake: (on) async {});
+    });
+    tearDown(() => store.db.close());
+
+    Map<String, Object?> data(String id, String dayText, String title, int updatedAt) => {
+          'format_version': ExportService.formatVersion,
+          'diaries': [
+            {'id': id, 'day': dayText, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': updatedAt},
+          ],
+        };
+
+    DiaryRow remote(String id, String title, int updatedAt) => DiaryRow(
+        id: id,
+        day: '$day',
+        title: title,
+        body: DiaryBody.empty,
+        bodyPlain: '',
+        createdAt: 1,
+        updatedAt: updatedAt,
+        deleted: false,
+        dirty: false);
+
+    test('a newer version of the same diary that came meanwhile is not overwritten', () async {
+      store.whenRead = () => store.applyRemote(remote('d1', '雲端較新的', 500));
+      final result = await export.apply(data('d1', '$day', '匯入的', 100), empty, empty, ImportConflict.keepPhone);
+      expect((await store.diaryOn(day))!.title, '雲端較新的');
+      expect(result.added, 0);
+    });
+
+    test('replacing the diary the user was asked about: one that the sync put on that day meanwhile is kept', () async {
+      await store.save(DiaryInput(day: day, title: '被問到的', body: DiaryBody.empty));
+      // While the files come in, the sync replaces it on this day with another diary, Q.
+      store.whenDayRead = () async {
+        await store.tombstone((await store.diaryOn(day))!.id);
+        return store.applyRemote(remote('q', '同步帶來的 Q', 500));
+      };
+      final result = await export.apply(data('d1', '$day', '匯入的', 100), empty, empty, ImportConflict.useImported);
+      final alive = [for (final r in await store.allDiaryRows()) if (!r.deleted && r.day == '$day') r.title];
+      expect(alive, ['同步帶來的 Q'], reason: 'the user chose to replace another diary, not this one');
+      expect((result.kept, result.replaced), (1, 0));
+    });
+
+    test('another diary that took the day meanwhile is kept, as the user chose for the days asked about', () async {
+      store.whenDayRead = () => store.applyRemote(remote('other', '雲端的另一篇', 500));
+      final result = await export.apply(data('d1', '$day', '匯入的', 100), empty, empty, ImportConflict.keepPhone);
+      final alive = [for (final r in await store.allDiaryRows()) if (!r.deleted && r.day == '$day') r.title];
+      expect(alive, ['雲端的另一篇'], reason: 'one diary a day');
+      expect(result.kept, 1);
+    });
+  });
+
   test('a file from another Google account, a tampered file, and a non-export file are refused', () async {
     await a.store.save(DiaryInput(day: day, title: 'x', body: DiaryBody.empty));
     final file = await exportFrom(a);
@@ -822,4 +887,30 @@ void main() {
     await expectLater(b.export.open(newer, Directory('${b.dir.path}/tmp3')),
         throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('更新'))));
   });
+}
+
+/// A store where something else writes right after the import first reads a diary (once).
+class _Meanwhile extends Store {
+  _Meanwhile(super.db, {required super.imagesDir});
+
+  /// Run once, right after the import has read the diary of that id, or of that day.
+  Future<Object?> Function()? whenRead, whenDayRead;
+
+  @override
+  Future<Diary?> byId(String id) async {
+    final found = await super.byId(id);
+    final run = whenRead;
+    whenRead = null;
+    await run?.call();
+    return found;
+  }
+
+  @override
+  Future<Diary?> diaryOn(Day day) async {
+    final found = await super.diaryOn(day);
+    final run = whenDayRead;
+    whenDayRead = null;
+    await run?.call();
+    return found;
+  }
 }
