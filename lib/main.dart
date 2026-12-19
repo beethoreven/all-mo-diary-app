@@ -64,6 +64,7 @@ Future<void> main() async {
   try {
     await AccountWipe(store: store, auth: auth, noBackupDir: diagnostics.noBackupDir).finishIfCut();
   } catch (e, st) {
+    // The mark stays: the app opens on a page that holds it until the deletion is done (ui/gate.dart).
     AppLog.error('account_wipe.resume_failed', e, st);
   }
   final fonts = FontManager(Directory(p.join(support.path, 'fonts')));

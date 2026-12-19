@@ -246,8 +246,10 @@ class SyncEngine extends ChangeNotifier {
   bool _held = false;
   Completer<void>? _released;
 
-  Future<void> _hold() async {
-    while (_held) {
+  /// [stop]: for [stoppedFor]. Anyone else waits while a sign-out is stopping the engine, even if they asked
+  /// first: what they would do is for an account that is going.
+  Future<void> _hold({bool stop = false}) async {
+    while (_held || _stopping && !stop) {
       await (_released ??= Completer<void>()).future;
     }
     _held = true;
@@ -493,6 +495,8 @@ class SyncEngine extends ChangeNotifier {
 
   /// One sync pass. Never shows a Google screen unless [interactive] (a user tap).
   Future<void> syncNow({bool interactive = false}) async {
+    // A sign-out is stopping the engine (stoppedFor): no pass, not even one asked for meanwhile.
+    if (_stopping) return;
     // Taken before the first await, so two callers can't both start a pass.
     if (_held) {
       _again = true;
@@ -692,11 +696,14 @@ class SyncEngine extends ChangeNotifier {
   /// [shown]: what the user was told would be lost. Something more of it here now (a diary saved meanwhile)
   /// stops it before [work] with [SignOutChanged].
   Future<T> stoppedFor<T>(Future<T> Function() work, {LeftOnPhone? shown}) async {
-    await _hold();
-    _retry?.cancel();
-    _retry = null;
+    // ★ Everything stopped at once, before waiting for a pass under way: while it is waited for, no other
+    //   pass may follow it, no switch change get in first, no retry fire, and no download start.
+    if (_stopping) throw StateError('already stopped');
     _stopping = true;
     _generation++;
+    _retry?.cancel();
+    _retry = null;
+    await _hold(stop: true);
     try {
       if (shown != null && (await _leftHere()).isMoreThan(shown)) throw const SignOutChanged();
       return await work();

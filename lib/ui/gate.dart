@@ -10,6 +10,7 @@ import '../core/time.dart';
 import '../services/auth_service.dart';
 import '../services/daily_check.dart';
 import '../services/feedback_service.dart';
+import '../services/sync_engine.dart';
 import '../state/providers.dart';
 import 'editor/diary_page.dart';
 import 'first_run/welcome_page.dart';
@@ -157,6 +158,9 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     AppLog.userName = s.userName;
     // ★ Signing out is deleting: nothing to do meanwhile, and the first-launch page only once it is over.
     if (ref.watch(signingOutProvider)) return const _SigningOutPage();
+    // A deletion that failed: the old diaries can't be used and no new ones written until it is done (the
+    // next try would delete them without asking).
+    if (s.raw[SyncKeys.wipePending] != null) return const _WipeLeftPage();
     // First launch: set a name, import, or restore from the cloud (an import or restore that is
     // still running keeps this page even once the name has come back).
     if (s.userName == null || _firstRunBusy) {
@@ -187,6 +191,50 @@ class _SigningOutPage extends StatelessWidget {
               SizedBox(height: 16),
               Text('正在登出並刪除手機上的資料，請勿關閉 App'),
             ]),
+          ),
+        ),
+      );
+}
+
+/// A sign-out's deletion failed (AccountWipe): nothing but trying again.
+class _WipeLeftPage extends ConsumerStatefulWidget {
+  const _WipeLeftPage();
+
+  @override
+  ConsumerState<_WipeLeftPage> createState() => _WipeLeftPageState();
+}
+
+class _WipeLeftPageState extends ConsumerState<_WipeLeftPage> {
+  bool _trying = false;
+
+  Future<void> _retry() async {
+    setState(() => _trying = true);
+    try {
+      await ref.read(accountWipeProvider).retry();
+    } catch (e, st) {
+      AppLog.error('account_wipe.retry_failed', e, st);
+      if (mounted) toast(context, '還是沒有刪除完，請稍後再按一次「重試」', duration: const Duration(seconds: 5));
+    } finally {
+      if (mounted) setState(() => _trying = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+        canPop: false,
+        child: Scaffold(
+          body: SafeArea(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Text('這支手機上的資料還沒刪除完（上次登出時沒有刪完）。刪除完成前不能使用 App，請按「重試」。',
+                      textAlign: TextAlign.center),
+                  const SizedBox(height: 20),
+                  FilledButton(onPressed: _trying ? null : _retry, child: const Text('重試')),
+                ]),
+              ),
+            ),
           ),
         ),
       );

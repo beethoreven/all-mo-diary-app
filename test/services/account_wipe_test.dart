@@ -75,6 +75,43 @@ class _Phone {
             ])));
 }
 
+class _MemoryStorage implements AuthStorage {
+  final values = <String, String>{};
+
+  @override
+  Future<String?> read(String key) async => values[key];
+
+  @override
+  Future<void> write(String key, String? value) async => value == null ? values.remove(key) : values[key] = value;
+}
+
+/// A sign-in of u1 that the clear doesn't take away: for an engine that, but for being held, could reach the
+/// cloud while the phone signs out.
+Future<AuthService> _stillSignedIn() async {
+  final auth = AuthService(_MemoryStorage()
+    ..values['auth_user'] = jsonEncode({'sub': 'u1', 'email': 'u1@example.com', 'name': null, 'photo': null}));
+  await auth.init();
+  return auth;
+}
+
+/// Runs [trigger] with everything but the engine's hold saying a pass may run: the switches on and bound to
+/// u1, no sign-out pending. Put back as it was afterwards. The engine's own sign-in ([_stillSignedIn]) stays.
+Future<void> _withSyncAllowed(Store store, Future<void> Function() trigger) async {
+  const keys = [SyncKeys.diaries, SyncKeys.media, SyncKeys.account, SyncKeys.wipePending];
+  final was = {for (final k in keys) k: await store.getSetting(k)};
+  await store.setSetting(SyncKeys.diaries, '1');
+  await store.setSetting(SyncKeys.media, '1');
+  await store.setSetting(SyncKeys.account, 'u1');
+  await store.setSetting(SyncKeys.wipePending, null);
+  try {
+    await trigger();
+  } finally {
+    for (final e in was.entries) {
+      await store.setSetting(e.key, e.value);
+    }
+  }
+}
+
 /// 主動登出：先登出、後只刪本機（AccountWipe）。雲端一個檔案都不能動。
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
@@ -245,15 +282,21 @@ void main() {
     await expectLater(a.auth.signIn(), throwsA(isA<SignOutUnderway>()));
   });
 
-  test('接著刪除時出錯：記號留著，下次開 App 再刪', () async {
+  test('接著刪除時出錯：記號留著（App 整個擋住，見畫面測試）；重試還是失敗就再留著，成功才刪完', () async {
     await inCloud();
-    final wipe = wipeOf(a)..afterTables = () async => throw const FileSystemException('disk');
+    var failing = true;
+    final wipe = wipeOf(a)
+      ..afterTables = () async {
+        if (failing) throw const FileSystemException('disk');
+      };
     await expectLater(wipe.signOutAndWipe(), throwsA(isA<FileSystemException>()));
-    final again = AccountWipe(store: a.store, auth: a.auth, noBackupDir: noBackup())
-      ..afterTables = () async => throw const FileSystemException('disk');
-    await expectLater(again.finishIfCut(), throwsA(isA<FileSystemException>()));
     expect(await a.store.getSetting(AccountWipe.pendingKey), '1');
-    expect(await AccountWipe(store: a.store, auth: a.auth, noBackupDir: noBackup()).finishIfCut(), isTrue);
+    await expectLater(wipe.retry(), throwsA(isA<FileSystemException>()));
+    expect(await a.store.getSetting(AccountWipe.pendingKey), '1');
+    expect(wipe.running.value, isFalse);
+    failing = false;
+    await wipe.retry();
+    expect(await a.store.getSetting(AccountWipe.pendingKey), isNull);
     await expectEmpty(a);
   });
 
@@ -282,12 +325,48 @@ void main() {
     await expectEmpty(a);
   });
 
-  test('先登出、才刪：記下順序；兩個時間點觸發的同步（回到前景、重試、按鈕）都不碰雲端', () async {
+  test('等正在跑的那一輪時就已經停住：它結束後不再接一輪，也不開始新的下載；第二次登出與匯入當場被擋', () async {
+    await inCloud();
+    await a.store.cachedImageFile(image).delete(); // showing it needs a download
+    final gate = Completer<void>();
+    cloud.beforeList = () => gate.future;
+    final pass = a.sync.syncNow();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final listings = cloud.listings;
+    final export = ExportService(
+        store: a.store,
+        sync: a.sync,
+        appVersion: () => '0.1.0',
+        cloud: ({required interactive}) => cloud,
+        api: ApiClient(baseUrl: ''));
+    final wipe = AccountWipe(store: a.store, auth: a.auth, sync: a.sync, export: export, noBackupDir: noBackup());
+    final wiping = wipe.signOutAndWipe();
+    // The same moment, before anything was awaited: a second sign-out and an import are refused.
+    await expectLater(wipe.signOutAndWipe(), throwsA(isA<SignOutStopped>()));
+    expect(export.begin('正在匯入'), isFalse);
+    // While it waits for the pass: a diary saved asks for another pass, the screen asks for an image.
+    var downloads = 0;
+    cloud.beforeDownload = (_) async => downloads++;
+    await a.sync.syncNow();
+    expect(await a.sync.resolveImage(image), isNull);
+    gate.complete();
+    cloud.beforeList = null;
+    await pass;
+    await wiping;
+    expect(cloud.listings, listings, reason: 'no pass after the one that was running');
+    expect(downloads, 0);
+    await expectEmpty(a);
+  });
+
+  test('先登出、才刪：記下順序；兩個時間點觸發的同步（回到前景、按鈕）在只差握住時也不碰雲端', () async {
     await inCloud();
     final before = cloud.snapshot;
+    // The engine signed in on its own: what keeps it from the cloud during the clear is being held.
+    final engine = SyncEngine(store: a.store, auth: await _stillSignedIn(), cloud: ({required interactive}) => cloud);
+    addTearDown(engine.dispose);
     final steps = <String>[];
     var calls = 0;
-    final wipe = wipeOf(a)
+    final wipe = AccountWipe(store: a.store, auth: a.auth, sync: engine, noBackupDir: noBackup())
       ..onStep = (step) async {
         steps.add(step);
         if (step == 'deleting') {
@@ -296,12 +375,24 @@ void main() {
           expect(await a.store.getSetting(SyncKeys.account), isNull);
           expect(await a.titles(), hasLength(2), reason: 'nothing deleted yet');
         }
-        final at = cloud.calls;
-        a.sync.debugForgetLastRun(); // not kept back by the minute between passes
-        await a.sync.maybeSync();
-        await a.sync.syncNow();
-        await a.sync.syncNow(interactive: true);
-        calls += cloud.calls - at;
+        await _withSyncAllowed(a.store, () async {
+          final at = cloud.calls;
+          engine.debugForgetLastRun(); // not kept back by the minute between passes
+          await engine.maybeSync();
+          await engine.syncNow();
+          await engine.syncNow(interactive: true);
+          calls += cloud.calls - at;
+        });
+      }
+      ..afterTables = () async {
+        // The diaries are gone: a pass now would put the cloud's image in the trash.
+        await _withSyncAllowed(a.store, () async {
+          final at = cloud.calls;
+          engine.debugForgetLastRun();
+          await engine.maybeSync();
+          await engine.syncNow(interactive: true);
+          calls += cloud.calls - at;
+        });
       };
     await wipe.signOutAndWipe();
     expect(steps, ['signed_out', 'deleting']);
@@ -428,7 +519,8 @@ void main() {
     addTearDown(wifi.close);
     final container = ProviderContainer(overrides: [
       storeProvider.overrideWithValue(a.store),
-      authServiceProvider.overrideWithValue(a.auth),
+      // Signed in on its own: what keeps it from the cloud during the clear is being held.
+      authServiceProvider.overrideWithValue(await _stillSignedIn()),
       syncCloudProvider.overrideWithValue(({required interactive}) => cloud),
       wifiArrivedProvider.overrideWithValue(wifi.stream),
     ]);
@@ -440,19 +532,17 @@ void main() {
     final before = cloud.snapshot;
     final wipe = AccountWipe(store: a.store, auth: a.auth, sync: engine, noBackupDir: noBackup())
       ..afterTables = () async {
-        // Something waits for Wi‑Fi: arriving on it starts a pass.
-        engine.heldForWifi = 2;
-        final at = cloud.calls;
-        wifi.add(null);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        expect(cloud.calls, at);
+        // The diaries are gone, and something waits for Wi‑Fi: arriving on it starts a pass, which would put
+        // the cloud's files in the trash.
+        await _withSyncAllowed(a.store, () async {
+          engine.heldForWifi = 2;
+          final at = cloud.calls;
+          wifi.add(null);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(cloud.calls, at);
+        });
       };
     await wipe.signOutAndWipe();
-    engine.heldForWifi = 2;
-    final at = cloud.calls;
-    wifi.add(null);
-    await Future<void>.delayed(const Duration(milliseconds: 50));
-    expect(cloud.calls, at, reason: 'afterwards too: nobody is signed in');
     expect(cloud.snapshot, before);
   });
 

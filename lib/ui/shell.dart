@@ -417,7 +417,7 @@ Future<bool> signOutFlow(BuildContext context, WidgetRef ref, {bool afterRevoke 
     // Signed out by now, or not at all; what is left of the deletion goes at the next start.
     if (afterRevoke && auth.user != null) await auth.signOut();
     final out = auth.user == null;
-    say(out ? '已登出，但手機上的資料沒有刪除完，下次開啟 App 時會繼續刪除' : '沒有登出，請稍後再試');
+    say(out ? '已登出，但手機上的資料還沒刪除完，請按「重試」' : '沒有登出，請稍後再試');
     if (out) shell.close();
     return out;
   }

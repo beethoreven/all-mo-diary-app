@@ -9,6 +9,7 @@ import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
 import 'package:allmodiary/domain/mood.dart';
+import 'package:allmodiary/services/account_wipe.dart';
 import 'package:allmodiary/services/api_client.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/daily_check.dart';
@@ -1619,6 +1620,45 @@ void main() {
       expect(store.imageFile(id).existsSync(), isTrue);
     });
 
+    appTest('清除失敗：整個 App 擋住、看不到舊日記也不能寫新的；恢復後按「重試」刪完', (tester) async {
+      var failing = true;
+      final store = await pumpApp(tester, signedIn: true, diaries: [diary('舊的日記')], overrides: [
+        accountWipeProvider.overrideWith((ref) => AccountWipe(
+              store: ref.watch(storeProvider),
+              auth: ref.watch(authServiceProvider),
+              sync: ref.watch(syncEngineProvider),
+              export: ref.watch(exportServiceProvider),
+              noBackupDir: noBackup.path,
+            )..onStep = (step) async {
+                // The tables can't be emptied (a full disk, say) until this is set back.
+                if (step == 'deleting' && failing) throw const FileSystemException('disk full');
+              }),
+      ]);
+      await signOutTapped(tester);
+      await tapAndWait(tester, find.text('刪除並登出'));
+      expect(authOf(tester).user, isNull);
+      expect(await titles(tester, store), ['舊的日記'], reason: 'the tables were never emptied');
+      expect(find.textContaining('這支手機上的資料還沒刪除完'), findsOneWidget);
+      expect(find.text('重試'), findsOneWidget);
+      // Neither the old diaries nor a way to write: no main screen, no first-launch page.
+      expect(find.text('舊的日記'), findsNothing);
+      expect(find.text('小明的日記'), findsNothing);
+      expect(find.text('設定名字'), findsNothing);
+      expect(find.text('行事曆'), findsNothing);
+      expect(find.byTooltip('用 Google 帳號登入'), findsNothing);
+
+      await tapAndWait(tester, find.text('重試'));
+      expect(find.textContaining('這支手機上的資料還沒刪除完'), findsOneWidget, reason: 'still failing: still blocked');
+      expect(await titles(tester, store), ['舊的日記']);
+
+      failing = false;
+      await tapAndWait(tester, find.text('重試'));
+      expect(await titles(tester, store), isEmpty);
+      expect(await setting(tester, store, AccountWipe.pendingKey), isNull);
+      expect(find.text('設定名字'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+    });
+
     appTest('匯出或匯入進行中：不能登出', (tester) async {
       final store = await pumpApp(tester, signedIn: true, diaries: [diary('我的日記')]);
       final service = ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false)
@@ -1633,7 +1673,9 @@ void main() {
 
     appTest('雲端同步沒開：警告會刪除全部；取消不刪，「先去匯出」打開匯出頁，「刪除並登出」才刪；這支手機的設定留著', (tester) async {
       final store = await pumpApp(tester,
-          signedIn: true, diaries: [diary('只在手機上')], settings: {Keys.theme: 'dark', Keys.weekStart: 'sunday'});
+          signedIn: true,
+          diaries: [diary('只在手機上')],
+          settings: {Keys.theme: 'dark', Keys.weekStart: 'sunday', SyncKeys.mediaWifiOnly: '1'});
       await signOutTapped(tester);
       expect(find.text('這支手機的日記沒有同步到雲端。登出會刪除手機上的全部資料，沒有匯出備份就救不回來。'), findsOneWidget);
       await tapAndWait(tester, find.text('取消'));
@@ -1652,6 +1694,7 @@ void main() {
       expect(find.text('設定名字'), findsOneWidget);
       expect(await setting(tester, store, Keys.theme), 'dark');
       expect(await setting(tester, store, Keys.weekStart), 'sunday');
+      expect(await setting(tester, store, SyncKeys.mediaWifiOnly), '1', reason: 'this phone\'s network preference');
       await tester.pump(const Duration(seconds: 6));
     });
   });

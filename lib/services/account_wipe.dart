@@ -90,13 +90,14 @@ class AccountWipe {
   static const pendingKey = SyncKeys.wipePending;
 
   /// Settings that are this phone's, not the account's, and stay: the look, the first day of the week,
-  /// what the server said about versions, announcements and fonts (a forced update must not go away by
+  /// whether images and videos go up only on Wi‑Fi (this phone's network), what the server said about versions, announcements and fonts (a forced update must not go away by
   /// signing out), and the phone's own counts of feedback and crashes. The rest goes; a setting added
   /// later goes too unless it is put here.
   static final keptSettings = <String>{
     pendingKey,
     Keys.theme,
     Keys.weekStart,
+    SyncKeys.mediaWifiOnly,
     CheckKeys.lastOkDay,
     CheckKeys.lastAt,
     CheckKeys.failDay,
@@ -162,6 +163,25 @@ class AccountWipe {
         await _wipe();
         return SignOutResult.wiped;
       }, shown: shown);
+    } finally {
+      running.value = false;
+      exporting?.end();
+    }
+  }
+
+  /// After a deletion that failed (now, or at start-up): tried again from the page that holds the whole app
+  /// meanwhile (ui/gate.dart). ★ Until it is done nothing of the app can be used: the old diaries would be
+  ///   shown and new ones written, and the next try would delete those without asking. Throws when it fails
+  ///   again; [pendingKey] stays.
+  Future<void> retry() async {
+    if (running.value) return;
+    final exporting = export;
+    if (exporting != null && !exporting.begin('正在刪除手機上的資料')) {
+      throw const SignOutStopped('正在匯出或匯入，請等它完成再試');
+    }
+    running.value = true;
+    try {
+      await sync!.stoppedFor(finishIfCut);
     } finally {
       running.value = false;
       exporting?.end();
