@@ -402,12 +402,13 @@ void main() {
       final auth = AuthService(storage)..exchange = neverCalled();
       await auth.init();
       storage.writes.clear();
-      await auth.renewBackendToken('amd1.r', int.parse(inDays(100)));
+      final exp = inDays(100); // 只算一次:跨過整秒時,兩次算出來會差 1
+      await auth.renewBackendToken('amd1.r', int.parse(exp));
       expect(storage.writes, [
-        {'auth_app_token': 'amd1.r', 'auth_app_token_exp': inDays(100)},
+        {'auth_app_token': 'amd1.r', 'auth_app_token_exp': exp},
       ]);
       final m = jsonDecode(File('${noBackup.path}/${StoreAuthStorage.fileName}').readAsStringSync()) as Map;
-      expect((m['auth_app_token'], m['auth_app_token_exp']), ('amd1.r', inDays(100)));
+      expect((m['auth_app_token'], m['auth_app_token_exp']), ('amd1.r', exp));
     });
 
     test('登出時通行證寫不進去:照樣變成未登入,其他清理也照做', () async {

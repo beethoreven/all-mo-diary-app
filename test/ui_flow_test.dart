@@ -146,6 +146,21 @@ void main() {
     }
   });
 
+  appTest('a small screen with text at twice the size: the tab bar does not overflow on any tab', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await pumpApp(tester, size: const Size(720, 1280));
+    expect(tester.takeException(), isNull);
+    for (final tab in ['行事曆', '篩選', '搜尋', '即將推出']) {
+      expect(find.text(tab), findsOneWidget);
+    }
+    for (final tab in ['篩選', '搜尋', '行事曆']) {
+      await tester.tap(find.text(tab));
+      await settle(tester);
+      expect(tester.takeException(), isNull, reason: '選到「$tab」時圖示變大、字變粗');
+    }
+  });
+
   group('forced update', () {
     const release = 'https://github.com/beethoreven/all-mo-diary-app/releases/latest';
     late _FakeLauncher launcher;

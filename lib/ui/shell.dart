@@ -132,24 +132,36 @@ class _TabItem extends StatelessWidget {
         selected: selected,
         button: true,
         enabled: !disabled,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: selected ? 28 : 22, color: color),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: weight(
-                Theme.of(context).textTheme.labelSmall!.copyWith(color: color, fontSize: 11),
-                selected ? 500 : 400,
-              ),
+        // The bar is a fixed 64 dp: the label grows with the phone's text size only up to 1.3 times (as
+        // Material's NavigationBar does), and stays on one line; anything that still does not fit (a narrow
+        // phone) is scaled down as a whole instead of overflowing.
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: selected ? 28 : 22, color: color),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 1,
+                  textScaler: MediaQuery.textScalerOf(context).clamp(maxScaleFactor: _maxLabelScale),
+                  style: weight(
+                    Theme.of(context).textTheme.labelSmall!.copyWith(color: color, fontSize: 11),
+                    selected ? 500 : 400,
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 }
+
+const _maxLabelScale = 1.3;
 
 class _TopBar extends ConsumerWidget implements PreferredSizeWidget {
   const _TopBar({required this.sub});
