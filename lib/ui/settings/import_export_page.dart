@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
@@ -408,7 +407,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
           final uri = await FilePicker.saveFileFromStream(
             fileName: name,
             // Streamed from the file: the whole of it would not fit in memory.
-            data: zip.openRead().map((chunk) => chunk is Uint8List ? chunk : Uint8List.fromList(chunk)),
+            data: ExportService.chunks(zip),
             mimeType: 'application/zip',
           );
           return uri != null;

@@ -1349,6 +1349,8 @@ void main() {
           matching: find.byWidgetPredicate(
               (w) => w is GestureDetector && w.behavior == HitTestBehavior.opaque && w.excludeFromSemantics && w.child is SizedBox));
       expect(space, findsOneWidget);
+      await tester.ensureVisible(space);
+      await tester.pump();
       for (var i = 0; i < times; i++) {
         if (i > 0) now = now.add(gap);
         await tester.tap(space);
@@ -1516,19 +1518,94 @@ void main() {
           ..createSync(recursive: true)
           ..writeAsBytesSync(bytes);
 
+    List<int> plainZipData(String id, String day, String title) => utf8.encode(jsonEncode({
+          'format_version': ExportService.formatVersion,
+          'user_name': null,
+          'diaries': [
+            {'id': id, 'day': day, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+          ],
+        }));
+
     List<int> plainZip(String id, String day, String title) {
-      final data = utf8.encode(jsonEncode({
-        'format_version': ExportService.formatVersion,
-        'user_name': null,
-        'diaries': [
-          {'id': id, 'day': day, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
-        ],
-      }));
+      final data = plainZipData(id, day, title);
       return ZipEncoder().encode(Archive()..addFile(ArchiveFile('data.json', data.length, data)));
     }
 
     Finder importButton() =>
         find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+
+    appTest('a small screen with text twice as big: the space is still at least 160 high and takes the taps',
+        (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      // Through the forced-update page, which opens the page on its own: the tab bar under the main pages is
+      // not this test's.
+      await pumpApp(tester, size: const Size(720, 1280), overrides: [
+        appVersionProvider.overrideWithValue('1.0.0'),
+      ], settings: {
+        CheckKeys.forceMin: '9.0.0',
+        CheckKeys.forceUrl: UpdateLinks.website,
+        CheckKeys.forceReason: '',
+      });
+      await tester.ensureVisible(find.text('匯出日記'));
+      await tester.pump();
+      await tester.tap(find.text('匯出日記'));
+      await settle(tester);
+      expect(find.text('匯入／匯出'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      final space = find.descendant(
+          of: find.byType(ImportExportPage),
+          matching: find.byWidgetPredicate(
+              (w) => w is GestureDetector && w.behavior == HitTestBehavior.opaque && w.excludeFromSemantics && w.child is SizedBox));
+      // Below the cards, past what is built ahead: scrolled to, as a thumb would.
+      await tester.dragUntilVisible(
+          space, find.descendant(of: find.byType(ImportExportPage), matching: find.byType(Scrollable)), const Offset(0, -200));
+      await settle(tester);
+      expect(tester.getSize(space).height, greaterThanOrEqualTo(160));
+      await tapSpace(tester, 20);
+      expect(plainButton(), findsOneWidget);
+    });
+
+    /// An export service like the app's, but that says the phone has [free] bytes left.
+    Override freeRoom(int Function() free) => exportServiceProvider.overrideWith((ref) => ExportService(
+        store: ref.watch(storeProvider),
+        sync: ref.watch(syncEngineProvider),
+        appVersion: () => '1.0.0',
+        cloud: ({required interactive}) => throw const NotSignedIn(),
+        api: ref.watch(apiClientProvider),
+        freeBytes: () async => free()));
+
+    appTest('what the screen says of a file that unpacks too big, or that the phone has no room for', (tester) async {
+      var free = 0;
+      await pumpApp(tester, overrides: [freeRoom(() => free)]);
+      await openPage(tester);
+      final service =
+          ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+      List<int> zipOf(Map<String, List<int>> entries) {
+        final archive = Archive();
+        entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+        return ZipEncoder().encode(archive);
+      }
+
+      final data = plainZipData('d-1', '2026-11-10', '一');
+      for (final (name, room, entries, says) in [
+        ('room.zip', 3000, {'data.json': data, 'images/i1.jpg': List.filled(5000, 1)}, '手機的空間不足，請先騰出空間再試'),
+        (
+          'huge.zip',
+          1 << 30,
+          {'data.json': [...data, ...List.filled(ExportService.dataJsonMax, 0x20)]},
+          '檔案太大，無法匯入'
+        ),
+      ]) {
+        free = ExportService.importMargin + room;
+        final file = picked(name, zipOf(entries));
+        picker.next = file.path;
+        await tester.tap(importButton());
+        await answerPlainWarning(tester);
+        await waitFor(tester, () => service.step.value == null && find.text(says).evaluate().isNotEmpty);
+        await settle(tester);
+      }
+    });
 
     appTest('importing a file that isn\'t encrypted: warned, confirmed only with 匯入 typed, and no sign-in for it',
         (tester) async {
@@ -1573,6 +1650,20 @@ void main() {
       await waitFor(tester, () => service.step.value == null && find.textContaining('匯入完成').evaluate().isNotEmpty);
       expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '別人給的');
       expect(find.textContaining('需要先登入'), findsNothing);
+      await settle(tester);
+    });
+
+    appTest('first launch: importing a file that isn\'t encrypted warns the same way and asks for no sign-in',
+        (tester) async {
+      final store = await pumpApp(tester, name: null);
+      final file = picked('plain.zip', plainZip('d-plain', '2026-11-10', '別人給的'));
+      picker.next = file.path;
+      await tester.tap(find.text('從匯出檔匯入'));
+      await answerPlainWarning(tester);
+      await waitFor(tester, () => find.textContaining('匯入完成').evaluate().isNotEmpty);
+      expect(find.textContaining('需要先登入'), findsNothing);
+      expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '別人給的');
+      expect(file.existsSync(), isFalse);
       await settle(tester);
     });
 

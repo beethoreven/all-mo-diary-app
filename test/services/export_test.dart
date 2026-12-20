@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:allmodiary/core/time.dart';
 import 'package:archive/archive_io.dart';
@@ -1177,11 +1178,11 @@ void main() {
       final file = zipOf('huge.zip', {'data.json': huge});
       expect(file.lengthSync(), lessThan(1024 * 1024));
       await expectLater(b.export.open(file, Directory('${b.dir.path}/tmp'), allowPlain: true),
-          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', '檔案太大，無法匯入')));
     });
 
     test('everything in it together may not take more than the phone has free', () async {
-      final room = ExportService.importMargin + 10000;
+      final room = ExportService.importMargin + 6000;
       final phone = await _Phone.create(cloud, freeBytes: () async => room);
       addTearDown(phone.dispose);
       final fits = zipOf('fits.zip', {'data.json': dataJson(), 'images/i1.jpg': List.filled(5000, 1)});
@@ -1194,7 +1195,7 @@ void main() {
         'videos/v1.mp4': List.filled(8000, 2),
       });
       await expectLater(phone.export.open(tooMuch, Directory('${phone.dir.path}/tmp2'), allowPlain: true),
-          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', '手機的空間不足，請先騰出空間再試')));
 
       // The phone can't tell its room: nothing more than a full phone stops it.
       final unknown = await _Phone.create(cloud, freeBytes: () async => throw StateError('no answer'));
@@ -1202,6 +1203,104 @@ void main() {
       final all = await unknown.export.open(tooMuch, Directory('${unknown.dir.path}/tmp'), allowPlain: true);
       expect(File('${all.videos.path}/v1.mp4').lengthSync(), 8000);
     });
+    test('no more entries than data.json, the files it names and a few to spare; empty ones count too', () async {
+      final image = jsonEncode([
+        {'insert': {DiaryBody.imageType: const ImageRef('i1', 1, 1).encode()}},
+        {'insert': '\n'},
+      ]);
+      List<int> naming() => utf8.encode(jsonEncode({
+            'format_version': ExportService.formatVersion,
+            'user_name': null,
+            'diaries': [
+              {'id': 'd1', 'day': '$day', 'title': '一篇', 'body': image, 'created_at': 1, 'updated_at': 2},
+            ],
+          }));
+      Map<String, List<int>> withEmpty(int n) => {
+            'data.json': naming(),
+            'images/i1.jpg': [1, 2, 3],
+            for (var i = 0; i < n; i++) 'extra/$i': const <int>[],
+          };
+      final fits = zipOf('fits.zip', withEmpty(ExportService.entriesSpare));
+      await b.export.open(fits, Directory('${b.dir.path}/tmp1'), allowPlain: true);
+      final over = zipOf('over.zip', withEmpty(ExportService.entriesSpare + 1));
+      await expectLater(b.export.open(over, Directory('${b.dir.path}/tmp2'), allowPlain: true),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+    });
+
+    test('a zip made by a Mac\'s Finder, with `__MACOSX/._<name>` beside every file, imports', () async {
+      final ids = [for (var i = 0; i < 150; i++) 'img-$i'];
+      final body = jsonEncode([
+        for (final id in ids) {'insert': {DiaryBody.imageType: ImageRef(id, 1, 1).encode()}},
+        {'insert': '\n'},
+      ]);
+      final data = utf8.encode(jsonEncode({
+        'format_version': ExportService.formatVersion,
+        'user_name': null,
+        'diaries': [
+          {'id': 'd1', 'day': '$day', 'title': '很多圖', 'body': body, 'created_at': 1, 'updated_at': 2},
+        ],
+      }));
+      final file = zipOf('finder.zip', {
+        'data.json': data,
+        '__MACOSX/._data.json': [0, 5, 22, 7],
+        for (final id in ids) ...{
+          'images/$id.jpg': [1, 2, 3],
+          '__MACOSX/images/._$id.jpg': [0, 5, 22, 7],
+        },
+      });
+      final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'), allowPlain: true);
+      final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
+      expect((result.added, result.images), (1, 150));
+    });
+
+    test('more entries than any export could have are refused before anything is taken out', () async {
+      final archive = Archive()..addFile(ArchiveFile('data.json', dataJson().length, dataJson()));
+      for (var i = 0; i < ExportService.entriesMost; i++) {
+        archive.addFile(ArchiveFile('e/$i', 0, const <int>[]));
+      }
+      final file = File('${b.dir.path}/many.zip')..writeAsBytesSync(ZipEncoder().encode(archive));
+      final tmp = Directory('${b.dir.path}/tmp');
+      await expectLater(b.export.open(file, tmp, allowPlain: true),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+      expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
+    });
+
+    test('an entry that comes out bigger than the zip says it is is refused', () async {
+      for (final (name, bytes, says) in [
+        ('images/i1.jpg', List.filled(5000, 7), 10),
+        ('data.json', [...dataJson(), ...List.filled(ExportService.dataJsonMax, 0x20)], 100),
+      ]) {
+        final zip = zipOf('lies.zip', {if (name != 'data.json') 'data.json': dataJson(), name: bytes}).readAsBytesSync();
+        // What the zip says of the entry's size, in its local header and in the central directory.
+        final view = ByteData.sublistView(zip);
+        final nameBytes = utf8.encode(name);
+        var patched = 0;
+        for (var i = 0; i + 4 <= zip.length; i++) {
+          final sig = view.getUint32(i, Endian.little);
+          final (sizeAt, nameLenAt, nameAt) = switch (sig) {
+            0x04034b50 => (22, 26, 30),
+            0x02014b50 => (24, 28, 46),
+            _ => (-1, 0, 0),
+          };
+          if (sizeAt < 0 || i + nameAt + nameBytes.length > zip.length) continue;
+          if (view.getUint16(i + nameLenAt, Endian.little) != nameBytes.length) continue;
+          if (utf8.decode(zip.sublist(i + nameAt, i + nameAt + nameBytes.length), allowMalformed: true) != name) continue;
+          view.setUint32(i + sizeAt, says, Endian.little);
+          patched++;
+        }
+        expect(patched, 2, reason: name);
+        final file = File('${b.dir.path}/lies-$says.zip')..writeAsBytesSync(zip);
+        final tmp = Directory('${b.dir.path}/tmp-$says');
+        await expectLater(b.export.open(file, tmp, allowPlain: true), throwsA(isA<ExportProblem>()), reason: name);
+        final written = tmp.existsSync() ? tmp.listSync(recursive: true).whereType<File>() : <File>[];
+        expect(written.every((f) => f.lengthSync() <= says), isTrue, reason: '$name: nothing past what it says');
+      }
+    });
+  });
+
+  test('a file goes to the save screen in pieces of 1 MiB', () async {
+    final file = File('${a.dir.path}/big.zip')..writeAsBytesSync(List.filled(1024 * 1024 * 5 ~/ 2, 3));
+    expect([await for (final c in ExportService.chunks(file)) c.length], [1 << 20, 1 << 20, 1 << 19]);
   });
 }
 

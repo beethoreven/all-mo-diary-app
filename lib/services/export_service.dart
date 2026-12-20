@@ -155,8 +155,20 @@ class ExportService {
   /// What an import keeps free on the phone while it takes a file apart.
   static const importMargin = 100 * 1024 * 1024;
 
-  /// What [open] says of a file whose contents are more than it takes apart.
+  /// What [open] says of a file it can't take apart as an export: entries it can't read, or more of them
+  /// than its data.json names.
   static const incomplete = '檔案內容不完整，無法匯入';
+
+  /// What [open] says of a data.json bigger than [dataJsonMax].
+  static const tooLarge = '檔案太大，無法匯入';
+
+  /// What [open] says when taking a file apart would leave less than [importMargin] free on the phone.
+  static const noRoom = '手機的空間不足，請先騰出空間再試';
+
+  /// The most entries a zip may have at all (folders and empty ones too), and how many more than data.json and
+  /// the files it names (each counted once).
+  static const entriesMost = 100000;
+  static const entriesSpare = 100;
 
   /// What [exportPlain] adds when a download it was asked for fails.
   static const tryPhoneOnly = '也可以改選「只匯出手機上有的」。';
@@ -347,6 +359,21 @@ class ExportService {
     return missing;
   }
 
+  /// [file] in pieces of 1 MiB, for a save screen: each piece is one call across to Android, and a file
+  /// stream's own 64 KB would make thousands of them.
+  static Stream<Uint8List> chunks(File file) async* {
+    final raf = await file.open();
+    try {
+      while (true) {
+        final chunk = await raf.read(1024 * 1024);
+        if (chunk.isEmpty) break;
+        yield chunk;
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
   /// Runs [use] on the phone's copy of an image or video, or the cached one; false when there is neither.
   Future<bool> _packLocal(String id, MediaKind kind, Future<void> Function(File file) use) async {
     for (final file in [store.mediaFile(id, kind), store.cachedMediaFile(id, kind)]) {
@@ -529,25 +556,36 @@ class ExportService {
     final input = InputFileStream(zipFile.path);
     try {
       final archive = ZipDecoder().decodeStream(input);
-      for (final entry in archive) {
-        if (!entry.isFile || entry.name.contains('..')) continue;
-        if (entry.name == 'data.json') {
-          final out = _Capped(OutputMemoryStream(), budget, most: dataJsonMax);
-          entry.writeContent(out);
-          data = (jsonDecode(utf8.decode(out.getBytes())) as Map).cast<String, Object?>();
-        } else if ((entry.name.startsWith('images/') && entry.name.endsWith('.jpg')) ||
-            (entry.name.startsWith('videos/') && entry.name.endsWith('.mp4'))) {
-          // Straight to a file: a video is tens of megabytes.
-          final dir = entry.name.startsWith('images/') ? imagesDir : videosDir;
-          final out = _Capped(OutputFileStream(p.join(dir.path, p.basename(entry.name))), budget);
-          try {
-            entry.writeContent(out);
-          } finally {
-            await out.close();
+      // Every entry counts, empty ones and folders too: each costs the phone something to go through.
+      if (archive.length > entriesMost) throw const ExportProblem(incomplete);
+      final json = archive.find('data.json');
+      if (json != null && json.isFile) {
+        final out = _Capped(OutputMemoryStream(), budget, most: dataJsonMax);
+        json.writeContent(out);
+        data = (jsonDecode(utf8.decode(out.getBytes())) as Map).cast<String, Object?>();
+        // No more entries than data.json and the files its diaries name, and some to spare. What a Mac's
+        // Finder adds (`__MACOSX/._<name>` beside every file) counts only against [entriesMost].
+        final counted = archive.where((e) => !e.name.startsWith('__MACOSX/')).length;
+        if (counted > 1 + _filesNamed(data) + entriesSpare) throw const ExportProblem(incomplete);
+        for (final entry in archive) {
+          if (!entry.isFile || entry.name.contains('..') || entry.name == 'data.json') continue;
+          if ((entry.name.startsWith('images/') && entry.name.endsWith('.jpg')) ||
+              (entry.name.startsWith('videos/') && entry.name.endsWith('.mp4'))) {
+            // Straight to a file: a video is tens of megabytes.
+            final dir = entry.name.startsWith('images/') ? imagesDir : videosDir;
+            final out = _Capped(OutputFileStream(p.join(dir.path, p.basename(entry.name))), budget);
+            try {
+              entry.writeContent(out);
+            } finally {
+              await out.close();
+            }
           }
         }
       }
-    } on _TooBig {
+    } on _TooBig catch (e) {
+      throw e.problem;
+    } on ArchiveException {
+      // What the zip says of an entry and what comes out of it disagree, or it can't be read.
       throw const ExportProblem(incomplete);
     } finally {
       await input.close();
@@ -560,6 +598,25 @@ class ExportService {
     // An export's version is checked from its header, before decrypting; a package has only this one.
     if ((data['format_version']! as int) > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
     return (data: await _upgrade(data), images: imagesDir, videos: videosDir);
+  }
+
+  /// How many images and videos the diaries of [data] name (a video's cover is an image).
+  static int _filesNamed(Map<String, Object?> data) {
+    final ids = <String>{};
+    final diaries = data['diaries'];
+    if (diaries is! List) return 0;
+    for (final d in diaries) {
+      final body = d is Map ? d['body'] : null;
+      if (body is! String) continue;
+      try {
+        ids
+          ..addAll(DiaryBody.imageIds(body))
+          ..addAll(DiaryBody.videoIds(body));
+      } catch (_) {
+        // A body that can't be read names nothing.
+      }
+    }
+    return ids.length;
   }
 
   Future<int?> _free() async {
@@ -786,9 +843,11 @@ class ExportService {
 /// What became of one imported diary (ExportService.apply).
 enum _Imported { added, replaced, kept, skipped }
 
-/// More came out of a file than [open] takes apart.
+/// More came out of a file than [open] takes apart; [problem] says which limit.
 class _TooBig implements Exception {
-  const _TooBig();
+  const _TooBig(this.problem);
+
+  final ExportProblem problem;
 }
 
 /// What a file may still put on the phone while it is taken apart: null when the phone can't tell its room,
@@ -801,7 +860,7 @@ class _Budget {
   void take(int n) {
     final had = left;
     if (had == null) return;
-    if (n > had) throw const _TooBig();
+    if (n > had) throw const _TooBig(ExportProblem(ExportService.noRoom));
     left = had - n;
   }
 }
@@ -818,7 +877,7 @@ class _Capped implements OutputStream {
 
   void _add(int n) {
     final limit = most;
-    if (limit != null && _written + n > limit) throw const _TooBig();
+    if (limit != null && _written + n > limit) throw const _TooBig(ExportProblem(ExportService.tooLarge));
     budget.take(n);
     _written += n;
   }
