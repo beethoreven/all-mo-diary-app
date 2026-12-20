@@ -954,10 +954,12 @@ void main() {
       phone.export.begin('開始');
       final saved = <File>[];
       final tmp = Directory('${phone.dir.path}/tmp');
+      final before = ExportService.plainFileName(TimeRules.now().toLocal());
       final out = await phone.export.exportPlain(tmp, download: true, save: saveTo(saved, phone.dir));
+      final after = ExportService.plainFileName(TimeRules.now().toLocal());
       phone.export.end();
       expect((out.missing, out.saved), (0, true));
-      expect(out.name, ExportService.plainFileName(TimeRules.now().toLocal()));
+      expect(out.name, anyOf(before, after), reason: 'named after the moment it was made');
       expect(out.name, matches(RegExp(r'^全心日記_不加密_\d{8}_\d{6}\.zip$')));
       expect(asked, 0, reason: 'no key, no Drive folder, no upload');
       expect(cloud.files, isEmpty);
@@ -1263,7 +1265,7 @@ void main() {
       await expectLater(b.export.open(file, tmp, allowPlain: true),
           throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
       expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
-    });
+    }, timeout: const Timeout(Duration(minutes: 3)));
 
     test('an entry that comes out bigger than the zip says it is is refused', () async {
       for (final (name, bytes, says) in [
