@@ -61,6 +61,19 @@ class ImportSkipped {
   final String reason;
 }
 
+/// What a picked file looks like, told before anything is read from it (ExportService.kindOf): the import
+/// page asks for a sign-in only for an encrypted one, and warns about a plain one before it is opened.
+enum TransferKind {
+  /// Starts with the header of an export (export_crypto.dart): needs the account that exported it.
+  encrypted,
+
+  /// Starts like a zip: the zip an export holds, not encrypted (see ExportService.open).
+  plain,
+
+  /// Neither: ExportService.open refuses it with its reason.
+  other,
+}
+
 /// What [ExportService.importAll] did with the files it was given.
 class ImportAllResult {
   const ImportAllResult(
@@ -85,7 +98,10 @@ class ImportAllResult {
 /// - The file name has no personal information (a leaked file wouldn't reveal a name).
 /// - The file inside is a zip: `data.json` + `images/<id>.jpg` + `videos/<id>.mp4`.
 /// - Import also takes that zip unencrypted (a transfer package, see [ExportService.open]), for diaries
-///   brought from another app.
+///   brought from another app, or written by [ExportService.exportPlain].
+/// - [ExportService.exportPlain] writes that zip unencrypted to a place the user picks, without a
+///   sign-in: a hidden way out of the import/export page for when the account that holds the key can't
+///   be signed in to any more. Its scratch copy is removed however it ends.
 class ExportService {
   ExportService(
       {required this.store,
@@ -163,17 +179,22 @@ class ExportService {
   void _awake(bool on) => unawaited(keepAwake?.call(on).catchError((Object _) {}));
 
   /// What the page says while an export runs: always what it is doing and how far it is.
-  void _tell(int part, String doing) => update('正在匯出，請勿關閉 App\n第 $part 步，共 3 步：$doing');
+  void _tell(int part, String doing, [int of = 3]) => update('正在匯出，請勿關閉 App\n第 $part 步，共 $of 步：$doing');
 
   static String _mb(int bytes) => (bytes / 1024 / 1024).toStringAsFixed(bytes < 10 * 1024 * 1024 ? 1 : 0);
 
   static String _of(int done, int total) =>
       '${_mb(done)}／${_mb(total)} MB（${total == 0 ? 100 : done * 100 ~/ total}%）';
 
-  static String fileName(DateTime local) {
+  static String fileName(DateTime local) => _named('匯出', local, 'amd');
+
+  /// The name offered for [exportPlain]'s file.
+  static String plainFileName(DateTime local) => _named('不加密', local, 'zip');
+
+  static String _named(String what, DateTime local, String ext) {
     String two(int v) => v.toString().padLeft(2, '0');
-    return '全心日記_匯出_${local.year}${two(local.month)}${two(local.day)}_'
-        '${two(local.hour)}${two(local.minute)}${two(local.second)}.amd';
+    return '全心日記_${what}_${local.year}${two(local.month)}${two(local.day)}_'
+        '${two(local.hour)}${two(local.minute)}${two(local.second)}.$ext';
   }
 
   Future<Map<String, Object?>> buildData() async {
@@ -204,61 +225,8 @@ class ExportService {
     final drive = cloud(interactive: true);
     final key = await ExportKeys(drive).getOrCreate();
     final data = await buildData();
-    await tmpDir.create(recursive: true);
     final zipFile = File(p.join(tmpDir.path, 'export.zip'));
-    final encoder = ZipFileEncoder()..create(zipFile.path);
-    var missing = 0;
-    try {
-      final json = utf8.encode(jsonEncode(data));
-      encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
-      final images = <String>{}, videos = <String>{};
-      for (final d in data['diaries']! as List) {
-        final body = (d as Map)['body'] as String;
-        images.addAll(DiaryBody.imageIds(body));
-        videos.addAll(DiaryBody.videoIds(body));
-      }
-      var packed = 0;
-      void tell() => _tell(1, '整理圖片與影片 $packed／${images.length + videos.length}');
-      final inTurn = OneAtATime();
-      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed: the
-      // phone never holds more of them for the export than come down at the same time, and none once it is over.
-      Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
-        final what = kind == MediaKind.video ? '影片' : '圖片';
-        // ★ They arrive side by side, but go into the zip one after another: two at once would write into
-        //   each other.
-        switch (await sync.withFile(id, kind, tmpDir, (file) => inTurn(() => encoder.addFile(file, name, level)),
-            onProgress: kind == MediaKind.video
-                ? (got, total) => _tell(
-                    1,
-                    '整理圖片與影片 $packed／${images.length + videos.length}，'
-                    '正在下載影片 ${total == null ? '${_mb(got)} MB' : _of(got, total)}')
-                : null)) {
-          case Fetched.ok:
-            break;
-          case Fetched.gone:
-            missing++;
-          case Fetched.otherAccount:
-            throw ExportProblem('有$what在另一個 Google 帳號的雲端硬碟裡，請換回原本的帳號再匯出');
-          case Fetched.noRoom:
-            throw const ExportProblem('手機的空間不足，請先騰出空間再試');
-          case Fetched.signedOut || Fetched.noPermission || Fetched.unreachable:
-            throw ExportProblem('有$what只在雲端、現在下載不到，請確認網路後再試');
-        }
-        packed++;
-        tell();
-      }
-
-      tell();
-      await together(images.toList(), imagesAtOnce, (id) => pack(id, MediaKind.image, 'images/$id.jpg'));
-      // One at a time: a video fills the connection by itself, and takes the phone's room.
-      for (final id in videos) {
-        // Stored, not compressed again: an MP4 is already compressed, and deflating tens of
-        // megabytes per video would only make the export slower.
-        await pack(id, MediaKind.video, 'videos/$id.mp4', ZipFileEncoder.store);
-      }
-    } finally {
-      await encoder.close();
-    }
+    final missing = await _zip(data, tmpDir, zipFile, steps: 3, lenient: false);
     final name = fileName(TimeRules.now().toLocal());
     final out = File(p.join(tmpDir.path, name));
     final header = AmdHeader(
@@ -287,6 +255,123 @@ class ExportService {
     return (name: name, missing: missing);
   }
 
+  /// Writes [data] with its images and videos into [zipFile], the zip inside an export. Returns how many
+  /// images and videos aren't in it because they can't be had: the cloud doesn't have them, or, when
+  /// [lenient], nobody signed in can reach them. Told as step 1 of [steps].
+  Future<int> _zip(Map<String, Object?> data, Directory tmpDir, File zipFile,
+      {required int steps, required bool lenient}) async {
+    await tmpDir.create(recursive: true);
+    final encoder = ZipFileEncoder()..create(zipFile.path);
+    var missing = 0;
+    try {
+      final json = utf8.encode(jsonEncode(data));
+      encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
+      final images = <String>{}, videos = <String>{};
+      for (final d in data['diaries']! as List) {
+        final body = (d as Map)['body'] as String;
+        images.addAll(DiaryBody.imageIds(body));
+        videos.addAll(DiaryBody.videoIds(body));
+      }
+      var packed = 0;
+      void tell() => _tell(1, '整理圖片與影片 $packed／${images.length + videos.length}', steps);
+      final inTurn = OneAtATime();
+      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed: the
+      // phone never holds more of them for the export than come down at the same time, and none once it is over.
+      Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
+        final what = kind == MediaKind.video ? '影片' : '圖片';
+        // ★ They arrive side by side, but go into the zip one after another: two at once would write into
+        //   each other.
+        switch (await sync.withFile(id, kind, tmpDir, (file) => inTurn(() => encoder.addFile(file, name, level)),
+            onProgress: kind == MediaKind.video
+                ? (got, total) => _tell(
+                    1,
+                    '整理圖片與影片 $packed／${images.length + videos.length}，'
+                    '正在下載影片 ${total == null ? '${_mb(got)} MB' : _of(got, total)}',
+                    steps)
+                : null)) {
+          case Fetched.ok:
+            break;
+          case Fetched.gone:
+            missing++;
+          // Without a sign-in, or with an account that can't reach it: what is on the phone still goes.
+          case Fetched.signedOut || Fetched.otherAccount || Fetched.noPermission when lenient:
+            missing++;
+          case Fetched.otherAccount:
+            throw ExportProblem('有$what在另一個 Google 帳號的雲端硬碟裡，請換回原本的帳號再匯出');
+          case Fetched.noRoom:
+            throw const ExportProblem('手機的空間不足，請先騰出空間再試');
+          case Fetched.signedOut || Fetched.noPermission || Fetched.unreachable:
+            throw ExportProblem('有$what只在雲端、現在下載不到，請確認網路後再試');
+        }
+        packed++;
+        tell();
+      }
+
+      tell();
+      await together(images.toList(), imagesAtOnce, (id) => pack(id, MediaKind.image, 'images/$id.jpg'));
+      // One at a time: a video fills the connection by itself, and takes the phone's room.
+      for (final id in videos) {
+        // Stored, not compressed again: an MP4 is already compressed, and deflating tens of
+        // megabytes per video would only make the export slower.
+        await pack(id, MediaKind.video, 'videos/$id.mp4', ZipFileEncoder.store);
+      }
+    } finally {
+      await encoder.close();
+    }
+    return missing;
+  }
+
+  /// About how much room [exportPlain] needs on the phone while it is made: the zip, as big as the images
+  /// and videos in it. One that isn't on the phone counts as a typical size, as it comes down for the
+  /// export (an image 200 KB, a video 20 MB).
+  Future<int> roomNeeded() async {
+    final images = <String>{}, videos = <String>{};
+    for (final d in (await buildData())['diaries']! as List) {
+      final body = (d as Map)['body'] as String;
+      images.addAll(DiaryBody.imageIds(body));
+      videos.addAll(DiaryBody.videoIds(body));
+    }
+    var bytes = 1024 * 1024;
+    for (final (ids, kind, typical) in [
+      (images, MediaKind.image, 200 * 1024),
+      (videos, MediaKind.video, 20 * 1024 * 1024),
+    ]) {
+      for (final id in ids) {
+        bytes += await _length(store.mediaFile(id, kind)) ?? await _length(store.cachedMediaFile(id, kind)) ?? typical;
+      }
+    }
+    return bytes;
+  }
+
+  static Future<int?> _length(File file) async {
+    try {
+      return await file.length();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// The hidden way out (import_export_page.dart): the same zip as inside an export, **not encrypted**,
+  /// saved by [save] to a place the user picks. Needs no sign-in: no key, no Drive folder, no upload.
+  /// Images and videos only in the cloud come down when the account signed in can have them; the others
+  /// are counted in `missing`. [save] gets the zip and the name to offer, and answers whether it was
+  /// saved (false: the user backed out). The zip is removed however this ends.
+  Future<({String name, int missing, bool saved})> exportPlain(Directory tmpDir,
+      {required Future<bool> Function(File zip, String name) save}) async {
+    final zipFile = File(p.join(tmpDir.path, 'plain.zip'));
+    try {
+      final data = await buildData();
+      final missing = await _zip(data, tmpDir, zipFile, steps: 2, lenient: true);
+      final name = plainFileName(TimeRules.now().toLocal());
+      _tell(2, '存檔', 2);
+      final saved = await save(zipFile, name);
+      if (saved) AppLog.info('export.plain_done', {'diaries': (data['diaries']! as List).length, 'missing': missing});
+      return (name: name, missing: missing, saved: saved);
+    } finally {
+      await deleteIfThere(zipFile);
+    }
+  }
+
   /// Goes on trying [ask] while the cloud can't be reached, for [patience]: by now the export has taken long
   /// enough that it shouldn't start over for a moment without a network.
   Future<T> _patiently<T>(Future<T> Function() ask) async {
@@ -300,6 +385,17 @@ class ExportService {
         await Future<void>.delayed(const Duration(seconds: 5));
       }
     }
+  }
+
+  /// What [file] looks like from its first bytes; [TransferKind.other] when it can't be read.
+  static Future<TransferKind> kindOf(File file) async {
+    try {
+      if (await AmdCrypto.readHeader(file) != null) return TransferKind.encrypted;
+      if (await _isZip(file)) return TransferKind.plain;
+    } on FileSystemException {
+      // Left to open(), which says why.
+    }
+    return TransferKind.other;
   }
 
   /// Whether [file] starts like a zip: a transfer package (see [open]).
@@ -316,14 +412,17 @@ class ExportService {
   /// Reads an export file. Returns the parsed data and the folders holding its images and videos.
   ///
   /// Also takes a **transfer package**: the same zip an export holds, not encrypted. Made on a computer
-  /// to bring diaries from another app (it can't encrypt: the key is only in the user's Drive). Nothing
-  /// exports one, so an export never leaves the phone readable.
-  Future<({Map<String, Object?> data, Directory images, Directory videos})> open(File file, Directory tmpDir) async {
+  /// to bring diaries from another app (it can't encrypt: the key is only in the user's Drive), or by
+  /// [exportPlain]. Only when [allowPlain]: anybody may have written one, so the user is warned first and
+  /// has to confirm (import_export_page.dart); every way in goes through that.
+  Future<({Map<String, Object?> data, Directory images, Directory videos})> open(File file, Directory tmpDir,
+      {bool allowPlain = false}) async {
     final parsed = await AmdCrypto.readHeader(file);
     final File zipFile;
     final bool decrypted;
     if (parsed == null) {
       if (!await _isZip(file)) throw const ExportProblem('這不是全心日記的匯出檔');
+      if (!allowPlain) throw const ExportProblem('這是不加密的匯出檔，需要先確認才能匯入');
       // Read in place and left where it is. When it is a picker's copy and not the user's own file,
       // the import page removes it (cache_leftovers.dart).
       zipFile = file;
@@ -419,8 +518,11 @@ class ExportService {
   ///   null leaves that file out.
   /// - [reason] turns what went wrong into the sentence kept in [ImportAllResult.skipped].
   /// - [onFile] is told which file is next (0-based), for a progress line.
+  /// - [plainApproved]: the paths of the files that aren't encrypted and that the user confirmed; any other
+  ///   such file is refused (see [open]).
   Future<ImportAllResult> importAll(
     List<File> files, {
+    required Set<String> plainApproved,
     required Future<Directory> Function() scratch,
     required Future<ImportConflict?> Function(File file, List<Day> days) onConflict,
     required String Function(Object error) reason,
@@ -437,7 +539,7 @@ class ExportService {
         final ({Map<String, Object?> data, Directory images, Directory videos}) opened;
         try {
           tmp = await scratch();
-          opened = await open(file, tmp);
+          opened = await open(file, tmp, allowPlain: plainApproved.contains(file.path));
         } finally {
           await afterRead?.call(file);
         }

@@ -14,6 +14,7 @@ import 'package:allmodiary/services/api_client.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/daily_check.dart';
 import 'package:allmodiary/services/diagnostics.dart';
+import 'package:allmodiary/services/export_crypto.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/font_manager.dart';
 import 'package:allmodiary/services/housekeeping.dart';
@@ -24,6 +25,7 @@ import 'package:allmodiary/ui/editor/diary_page.dart';
 import 'package:allmodiary/ui/editor/toolbar.dart';
 import 'package:allmodiary/ui/editor/video_player_page.dart';
 import 'package:allmodiary/ui/editor/video_trim_page.dart';
+import 'package:allmodiary/ui/settings/import_export_page.dart';
 import 'package:allmodiary/ui/widgets/mood.dart';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -646,6 +648,8 @@ void main() {
     Future<void> importFile(File file, String message) async {
       picker.next = file.path;
       await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+      // Every zip is taken for a file that isn't encrypted.
+      await answerPlainWarning(tester);
       // The import reads and writes real files, so it gets turns until it is done. A spinner shows
       // meanwhile, so no pumpAndSettle.
       var said = false;
@@ -1289,6 +1293,7 @@ void main() {
     final before = cloud.files.length;
     picker.next = package.path;
     await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+    await answerPlainWarning(tester);
     // Left as soon as the import has begun.
     for (var i = 0; i < 100 && service.step.value == null; i++) {
       await tester.pump(const Duration(milliseconds: 1));
@@ -1307,6 +1312,276 @@ void main() {
     expect(await tester.runAsync(() async => (await store.allDiaryRows()).length), 300);
     expect(cloud.files.length, greaterThan(before), reason: 'the imported diaries are synced');
     await settle(tester);
+  });
+
+  group('the export that isn\'t encrypted, and importing such a file', () {
+    late Directory cache;
+    late _FilePicker picker;
+
+    /// Now, moved on by the tests that tap.
+    late DateTime now;
+
+    setUp(() {
+      now = fixedNow;
+      TimeRules.now = () => now;
+      cache = Directory.systemTemp.createTempSync('amd_ui_cache_');
+      final paths = PathProviderPlatform.instance, pickers = FilePickerPlatform.instance;
+      PathProviderPlatform.instance = _CacheFolder(cache.path);
+      FilePickerPlatform.instance = picker = _FilePicker();
+      addTearDown(() {
+        PathProviderPlatform.instance = paths;
+        FilePickerPlatform.instance = pickers;
+        cache.deleteSync(recursive: true);
+      });
+    });
+
+    Future<void> openPage(WidgetTester tester) async {
+      await tester.tap(find.byIcon(Icons.more_vert_rounded));
+      await settle(tester);
+      await tester.tap(find.text('匯入/匯出'));
+      await settle(tester);
+    }
+
+    /// Taps the empty space below the cards [times], [gap] apart.
+    Future<void> tapSpace(WidgetTester tester, int times, {Duration gap = Duration.zero}) async {
+      final space = find.descendant(
+          of: find.byType(ImportExportPage),
+          matching: find.byWidgetPredicate(
+              (w) => w is GestureDetector && w.behavior == HitTestBehavior.opaque && w.excludeFromSemantics && w.child is SizedBox));
+      expect(space, findsOneWidget);
+      for (var i = 0; i < times; i++) {
+        if (i > 0) now = now.add(gap);
+        await tester.tap(space);
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    Finder plainButton() => find.widgetWithText(FilledButton, '不加密匯出');
+
+    /// What the app's scratch folder holds (export and import).
+    List<FileSystemEntity> scratch() {
+      final dir = Directory(p.join(cache.path, 'amd_transfer'));
+      return dir.existsSync() ? dir.listSync(recursive: true).whereType<File>().toList() : [];
+    }
+
+    /// Gives real file work turns until [done].
+    Future<void> waitFor(WidgetTester tester, bool Function() done) async {
+      for (var i = 0; i < 400 && !done(); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(done(), isTrue);
+    }
+
+    appTest('19 taps on the empty space show nothing; the 20th within 10 seconds shows it, in wine red, until the '
+        'page is left', (tester) async {
+      await pumpApp(tester);
+      await openPage(tester);
+      await tapSpace(tester, 19, gap: const Duration(milliseconds: 400));
+      expect(find.text('不加密匯出'), findsNothing);
+      now = now.add(const Duration(milliseconds: 400));
+      await tapSpace(tester, 1);
+      expect(plainButton(), findsOneWidget);
+      final style = tester.widget<FilledButton>(plainButton()).style!;
+      expect(style.backgroundColor!.resolve({}), const Color(0xFF7B1E2B));
+      expect(style.foregroundColor!.resolve({}), Colors.white);
+      expect(find.textContaining('任何人都能打開、拿去用'), findsOneWidget);
+
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      await openPage(tester);
+      expect(find.text('不加密匯出'), findsNothing, reason: 'shown only while the page stays open');
+    });
+
+    appTest('20 taps over 11 seconds show nothing; the window slides, so two more right away do', (tester) async {
+      await pumpApp(tester);
+      await openPage(tester);
+      final gap = Duration(milliseconds: 11000 ~/ 19);
+      await tapSpace(tester, 20, gap: gap);
+      expect(find.text('不加密匯出'), findsNothing);
+      await tapSpace(tester, 1);
+      expect(find.text('不加密匯出'), findsNothing, reason: 'the 21st and the 2nd: 10.4 seconds apart');
+      await tapSpace(tester, 1);
+      expect(plainButton(), findsOneWidget, reason: 'the 22nd and the 3rd: under 10 seconds apart');
+    });
+
+    appTest('without a sign-in it saves the zip where the user picks, never asking the cloud; backing out of the '
+        'save screen saves nothing; no zip stays', (tester) async {
+      var asked = 0;
+      final store = await pumpApp(tester,
+          diaries: [DiaryInput(day: const Day(2026, 11, 10), title: '留著的', body: DiaryBody.empty)],
+          overrides: [
+            exportServiceProvider.overrideWith((ref) => ExportService(
+                store: ref.watch(storeProvider),
+                sync: ref.watch(syncEngineProvider),
+                appVersion: () => '1.0.0',
+                cloud: ({required interactive}) {
+                  asked++;
+                  throw const NotSignedIn();
+                },
+                api: ref.watch(apiClientProvider))),
+          ]);
+      final service =
+          ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+      await openPage(tester);
+      await tapSpace(tester, 20);
+
+      Future<void> exportIt() async {
+        await tester.ensureVisible(plainButton());
+        await tester.pump();
+        await tester.tap(plainButton());
+        await settle(tester);
+        expect(find.textContaining('任何人都能打開、拿去用'), findsNWidgets(2), reason: 'said again before it starts');
+        expect(find.textContaining(RegExp(r'製作時手機上大約需要 [\d.]+ (KB|MB) 的空間')), findsOneWidget);
+        await tester.tap(find.text('我了解，仍要匯出'));
+        await tester.pump();
+      }
+
+      picker.cancelSave = true;
+      await exportIt();
+      await waitFor(tester, () => service.step.value == null && find.text('沒有存檔').evaluate().isNotEmpty);
+      expect(find.text('匯出完成'), findsNothing);
+      expect(scratch(), isEmpty);
+      await settle(tester);
+
+      picker.cancelSave = false;
+      await exportIt();
+      await waitFor(tester, () => find.textContaining('已存成不加密的檔案').evaluate().isNotEmpty);
+      expect(find.textContaining('請妥善保管，這個檔案任何人都能打開。'), findsOneWidget);
+      expect(find.textContaining('只有用這個 Google 帳號'), findsNothing);
+      expect(picker.savedName, matches(RegExp(r'^全心日記_不加密_\d{8}_\d{6}\.zip$')));
+      expect(find.textContaining(picker.savedName!), findsOneWidget);
+      expect(picker.savedType, 'application/zip');
+      final data = ZipDecoder().decodeBytes(picker.saved!).findFile('data.json')!;
+      expect(jsonDecode(utf8.decode(data.content as List<int>)),
+          await tester.runAsync(() => service.buildData()));
+      expect(scratch(), isEmpty);
+      expect(asked, 0);
+      expect(find.textContaining('需要先登入'), findsNothing);
+      await tester.tap(find.text('好'));
+      await settle(tester);
+      expect(await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))), isNotNull);
+    });
+
+    File picked(String name, List<int> bytes) =>
+        File(p.join(cache.path, 'file_picker', '3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9f', name))
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(bytes);
+
+    List<int> plainZip(String id, String day, String title) {
+      final data = utf8.encode(jsonEncode({
+        'format_version': ExportService.formatVersion,
+        'user_name': null,
+        'diaries': [
+          {'id': id, 'day': day, 'title': title, 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+        ],
+      }));
+      return ZipEncoder().encode(Archive()..addFile(ArchiveFile('data.json', data.length, data)));
+    }
+
+    Finder importButton() =>
+        find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+
+    appTest('importing a file that isn\'t encrypted: warned, confirmed only with 匯入 typed, and no sign-in for it',
+        (tester) async {
+      final store = await pumpApp(tester);
+      await openPage(tester);
+      final service =
+          ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+
+      var file = picked('plain.zip', plainZip('d-plain', '2026-11-10', '別人給的'));
+      picker.next = file.path;
+      await tester.tap(importButton());
+      await answerPlainWarning(tester, confirm: false);
+      await settle(tester);
+      expect(find.text('沒有確認，沒有匯入'), findsOneWidget, reason: 'why is told although nothing began');
+      expect(find.textContaining('需要先登入'), findsNothing, reason: 'nothing encrypted: no sign-in');
+      expect(await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))), isNull);
+      expect(file.existsSync(), isFalse, reason: 'the picker\'s copy goes all the same');
+      expect(find.text('匯入完成'), findsNothing);
+
+      file = picked('plain.zip', plainZip('d-plain', '2026-11-10', '別人給的'));
+      picker.next = file.path;
+      await tester.tap(importButton());
+      await waitForPlainWarning(tester);
+      expect(find.text('・plain.zip'), findsOneWidget, reason: 'one file is named too');
+      expect(find.textContaining('不是加密的：'), findsNothing);
+      expect(
+          find.text('這是一個不加密的匯出檔，內容可能不是由你本人撰寫，會不會有危害手機的內容，我們並不知道，是否確定要匯入'), findsOneWidget);
+      expect(find.text('請輸入「匯入」'), findsOneWidget);
+      final field = find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+      final confirmButton = find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, '匯入'));
+      VoidCallback? confirm() => tester.widget<FilledButton>(confirmButton).onPressed;
+      expect(confirm(), isNull);
+      for (final wrong in ['匯', '匯出', '匯 入', '匯入吧']) {
+        await tester.enterText(field, wrong);
+        await tester.pump();
+        expect(confirm(), isNull, reason: '「$wrong」');
+      }
+      await tester.enterText(field, '  匯入 ');
+      await tester.pump();
+      expect(confirm(), isNotNull);
+      await tester.tap(confirmButton);
+      await waitFor(tester, () => service.step.value == null && find.textContaining('匯入完成').evaluate().isNotEmpty);
+      expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '別人給的');
+      expect(find.textContaining('需要先登入'), findsNothing);
+      await settle(tester);
+    });
+
+    appTest('an encrypted file among them still asks for a sign-in: declined, it is left out and the rest come in',
+        (tester) async {
+      final store = await pumpApp(tester);
+      await openPage(tester);
+      final header = AmdCrypto.buildHeader(const AmdHeader(
+          formatVersion: ExportService.formatVersion,
+          appVersion: '1.0.0',
+          exportedAt: '2026-11-01T00:00:00Z',
+          keyId: 'k1',
+          noncePrefix: 'AAAAAAAAAAA='));
+      final encrypted = picked('mine.amd', [...header, 1, 2, 3]);
+      final plain = picked('plain.zip', plainZip('d-plain', '2026-11-10', '別人給的'));
+      picker.all = [encrypted.path, plain.path];
+      await tester.tap(importButton());
+      for (var i = 0; i < 300 && find.textContaining('匯出與匯入需要先登入').evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(find.textContaining('匯出與匯入需要先登入'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      await answerPlainWarning(tester);
+      await waitFor(tester, () => find.text('匯入完成，有檔案沒有匯入').evaluate().isNotEmpty);
+      expect(find.textContaining('匯入了 1 個檔案：新增 1 篇'), findsOneWidget);
+      expect(find.textContaining('・mine.amd：需要先登入'), findsOneWidget);
+      expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '別人給的');
+      expect(encrypted.existsSync() || plain.existsSync(), isFalse);
+      await tester.tap(find.text('好'));
+      await settle(tester);
+    });
+
+    appTest('declining the warning about several files leaves them all out, and says so', (tester) async {
+      final store = await pumpApp(tester);
+      await openPage(tester);
+      final files = [
+        picked('one.zip', plainZip('d-1', '2026-11-09', '一')),
+        picked('two.zip', plainZip('d-2', '2026-11-10', '二')),
+      ];
+      picker.all = [for (final f in files) f.path];
+      await tester.tap(importButton());
+      await waitForPlainWarning(tester);
+      expect(find.text('以下 2 個檔案不是加密的：'), findsOneWidget);
+      expect(find.text('・one.zip'), findsOneWidget);
+      expect(find.text('・two.zip'), findsOneWidget);
+      await answerPlainWarning(tester, confirm: false);
+      await settle(tester);
+      expect(find.textContaining('匯入了 0 個檔案'), findsOneWidget);
+      expect(find.textContaining('・one.zip：沒有確認，沒有匯入'), findsOneWidget);
+      expect(find.textContaining('・two.zip：沒有確認，沒有匯入'), findsOneWidget);
+      expect(await tester.runAsync(() async => (await store.allDiaryRows()).length), 0);
+      expect(files.any((f) => f.existsSync()), isFalse);
+      await tester.tap(find.text('好'));
+      await settle(tester);
+    });
   });
 
   for (final (answer, delete) in [(200, true), (200, false), (500, false)]) {
@@ -1801,6 +2076,28 @@ void appTest(String description, Future<void> Function(WidgetTester tester) body
   });
 }
 
+/// Gives the reading of the picked files turns until the warning about the ones that aren't encrypted shows.
+Future<void> waitForPlainWarning(WidgetTester tester) async {
+  for (var i = 0; i < 300 && find.text(plainImportWarning).evaluate().isEmpty; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+  expect(find.text(plainImportWarning), findsOneWidget);
+}
+
+/// Waits for the warning about files that aren't encrypted, then types 匯入 and confirms ([confirm]), or
+/// backs out.
+Future<void> answerPlainWarning(WidgetTester tester, {bool confirm = true}) async {
+  await waitForPlainWarning(tester);
+  final dialog = find.byType(AlertDialog);
+  if (confirm) {
+    await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), '匯入');
+    await tester.pump();
+  }
+  await tester.tap(find.descendant(of: dialog, matching: confirm ? find.widgetWithText(FilledButton, '匯入') : find.widgetWithText(TextButton, '取消')));
+  await tester.pump();
+}
+
 /// Taps [finder], then gives the work it starts turns until no dialog shows a spinner (pumpAndSettle would
 /// wait on the spinner for ever), then settles.
 Future<void> tapAndWait(WidgetTester tester, Finder finder) async {
@@ -1889,6 +2186,40 @@ class _FilePicker extends FilePickerPlatform {
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async => [for (final path in all ?? [?next]) _PickedFile(path)];
+
+  /// The save screen: the user backs out of it when [cancelSave].
+  bool cancelSave = false;
+
+  /// What the save screen was given: the name offered, the MIME type, and everything written.
+  String? savedName, savedType;
+  List<int>? saved;
+
+  @override
+  bool get supportsSaveFileFromStream => true;
+
+  @override
+  Future<Uri?> saveFileFromStream({
+    required String fileName,
+    required Stream<Uint8List> data,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    if (cancelSave) return null;
+    final bytes = <int>[];
+    await for (final chunk in data) {
+      bytes.addAll(chunk);
+    }
+    savedName = fileName;
+    savedType = mimeType;
+    saved = bytes;
+    return Uri.parse('content://documents/$fileName');
+  }
 }
 
 final class _PickedFile extends PlatformFile {
