@@ -82,12 +82,14 @@ void main() {
   });
 
   group('sweep', () {
-    test('what earlier runs left goes: the pickers\' copies and the transfer scratch folder; the rest stays', () async {
+    test('what earlier runs left goes: the pickers\' copies, a save cut off and the transfer scratch folder; the rest stays',
+        () async {
       put('file_picker/$uuid/old.amd');
       put('$uuid/IMG_0001.jpg');
       put('${uuid2.toUpperCase()}/IMG_0002.heic');
       put('${CacheLeftovers.transferFolder}/run1/import.zip');
       put('${CacheLeftovers.transferFolder}/run1/images/i1.jpg');
+      put('file_picker_save/save123.tmp'); // an unencrypted export saved over a file, cut off
       // Downloads of cloud-only pictures and videos (Store.cachedMediaFile), and anything else.
       put('images/cloud.jpg');
       put('videos/cloud.mp4');

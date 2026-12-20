@@ -15,13 +15,16 @@ import '../core/log.dart';
 ///   later.
 /// - Picking a picture (image_picker): `<cache>/<uuid>/<name>`, the full-size original with its
 ///   EXIF; a diary keeps only the shrunk picture without it.
+/// - Saving the unencrypted export over a file that is already there (file_picker's
+///   saveFileFromStream): `<cache>/file_picker_save/save<n>.tmp`, a whole readable copy until the
+///   save is done. The plugin removes it then, but not when the app is closed mid-way.
 ///
 /// So a copy is removed as soon as it has been read ([removePicked]), and whatever an earlier run
 /// left behind goes at start-up ([sweep]): the app was closed mid-way, or an earlier version didn't
 /// clean up. Only things inside the cache folder are ever removed, and Android may clear that folder
 /// at any time anyway; the user's own file is never touched.
 ///
-/// The two layouts are the plugins' own (android_file_picker 2.4.1, image_picker_android 0.8.13):
+/// The layouts are the plugins' own (android_file_picker 2.4.1, image_picker_android 0.8.13):
 /// check them when upgrading either.
 class CacheLeftovers {
   const CacheLeftovers([this._cache]);
@@ -35,6 +38,7 @@ class CacheLeftovers {
   static const transferFolder = 'amd_transfer';
 
   static const _filePickerFolder = 'file_picker';
+  static const _filePickerSaveFolder = 'file_picker_save';
 
   static final _uuid = RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', caseSensitive: false);
 
@@ -84,7 +88,9 @@ class CacheLeftovers {
       for (final entry in found) {
         if (entry is! Directory) continue;
         final name = p.basename(entry.path);
-        if (name != transferFolder && name != _filePickerFolder && !_uuid.hasMatch(name)) continue;
+        if (name != transferFolder && name != _filePickerFolder && name != _filePickerSaveFolder && !_uuid.hasMatch(name)) {
+          continue;
+        }
         try {
           if (olderThan != null && DateTime.now().difference((await entry.stat()).modified) <= olderThan) continue;
           await entry.delete(recursive: true);
