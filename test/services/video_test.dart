@@ -100,7 +100,10 @@ void main() {
     phone.hold = Completer<void>();
     final work = videos.add(picked, screen);
     final failed = expectLater(work, throwsA(isA<VideoCancelled>()));
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // Wait for the work to reach the shrinking step; a busy machine takes longer than a fixed pause.
+    for (var i = 0; i < 250 && names(store.videosDir).isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
     expect(names(store.videosDir), hasLength(1), reason: 'being written under a temporary name');
     expect(names(store.videosDir).single, endsWith('.part'));
     await videos.cancel();
