@@ -164,6 +164,10 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     api: ref.watch(apiClientProvider),
     keepAwake: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on, why: 'transfer'),
     notice: ref.watch(workNoticeProvider),
+    freeBytes: () async {
+      final mb = (await PlatformInfo.state())['storage_free_mb'];
+      return mb is int ? mb * 1024 * 1024 : null;
+    },
   );
 });
 

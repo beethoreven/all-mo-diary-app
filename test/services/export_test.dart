@@ -72,7 +72,8 @@ class _Phone {
   static Future<_Phone> create(FakeCloud cloud,
       {Duration patience = Duration.zero,
       bool signedIn = true,
-      CloudStore Function({required bool interactive})? cloudFor}) async {
+      CloudStore Function({required bool interactive})? cloudFor,
+      Future<int?> Function()? freeBytes}) async {
     final dir = Directory.systemTemp.createTempSync('amd_export_');
     final store = Store(AppDb(NativeDatabase.memory()),
         imagesDir: Directory('${dir.path}/images'), cacheDir: Directory('${dir.path}/cache'));
@@ -93,6 +94,7 @@ class _Phone {
         cloud: factory,
         api: api,
         keepAwake: (on) async => awake.add(on),
+        freeBytes: freeBytes,
         patience: patience);
     return _Phone(store, sync, export, dir, api, awake);
   }
@@ -951,7 +953,7 @@ void main() {
       phone.export.begin('開始');
       final saved = <File>[];
       final tmp = Directory('${phone.dir.path}/tmp');
-      final out = await phone.export.exportPlain(tmp, save: saveTo(saved, phone.dir));
+      final out = await phone.export.exportPlain(tmp, download: true, save: saveTo(saved, phone.dir));
       phone.export.end();
       expect((out.missing, out.saved), (0, true));
       expect(out.name, ExportService.plainFileName(TimeRules.now().toLocal()));
@@ -1002,19 +1004,19 @@ void main() {
       addTearDown(out.dispose);
       await out.store.save(DiaryInput(day: day, title: '都有', body: (await b.store.diaryOn(day))!.body));
       final saved = <File>[];
-      final none = await out.export.exportPlain(Directory('${out.dir.path}/tmp'), save: saveTo(saved, out.dir));
+      final none = await out.export.exportPlain(Directory('${out.dir.path}/tmp'), download: true, save: saveTo(saved, out.dir));
       expect((none.missing, none.saved), (3, true));
       expect([for (final e in ZipDecoder().decodeBytes(saved.single.readAsBytesSync())) e.name], ['data.json']);
 
       // Signed in with the account they are in: they come down, and don't stay.
-      final whole = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), save: saveTo(saved, b.dir));
+      final whole = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), download: true, save: saveTo(saved, b.dir));
       expect(whole.missing, 0);
       expect(ZipDecoder().decodeBytes(saved.last.readAsBytesSync()).length, 4);
       expect(filesOn(b).where((f) => f.endsWith('.jpg') || f.endsWith('.mp4')), isEmpty);
 
       // Signed in with another account than the one they are in: left out too.
       await b.store.setSetting(SyncKeys.account, 'someone-else');
-      final other = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), save: saveTo(saved, b.dir));
+      final other = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), download: true, save: saveTo(saved, b.dir));
       expect(other.missing, 3);
     });
 
@@ -1027,10 +1029,66 @@ void main() {
       for (final refusal in <Object>[const DriveNotAuthorized(), const NotSignedIn()]) {
         cloud.beforeDownload = (_) async => throw refusal;
         final saved = <File>[];
-        final out = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), save: saveTo(saved, b.dir));
+        final out = await b.export.exportPlain(Directory('${b.dir.path}/tmp'), download: true, save: saveTo(saved, b.dir));
         expect((out.missing, out.saved), (3, true), reason: '$refusal');
         expect([for (final e in ZipDecoder().decodeBytes(saved.single.readAsBytesSync())) e.name], ['data.json']);
       }
+    });
+
+    test('the images and videos only in the cloud are counted from the phone alone', () async {
+      final (image, video) = await withMedia(a, day);
+      expect(await a.export.onlyInCloud(), 0);
+      await a.store.imageFile(image).delete();
+      await a.store.videoFile(video.id).delete();
+      expect(await a.export.onlyInCloud(), 2);
+      // One kept for looking at is on the phone.
+      final cached = a.store.cachedMediaFile(video.id, MediaKind.video);
+      await cached.parent.create(recursive: true);
+      await cached.writeAsBytes([1, 2, 3]);
+      expect(await a.export.onlyInCloud(), 1);
+      expect(cloud.files, isEmpty);
+    });
+
+    test('only what is on the phone: the cloud isn\'t asked at all, and the rest is counted', () async {
+      final (image, video) = await withMedia(a, day);
+      await a.sync.setDiariesOn(true);
+      await a.sync.setMediaOn(true);
+      await b.sync.setDiariesOn(true);
+      var asked = 0;
+      final phone = await _Phone.create(cloud, cloudFor: ({required interactive}) {
+        asked++;
+        return cloud;
+      });
+      addTearDown(phone.dispose);
+      await phone.store.save(DiaryInput(day: day, title: '都有', body: (await b.store.diaryOn(day))!.body));
+      // The cover is on this phone; the image and the video only in the cloud.
+      final cover = phone.store.imageFile(video.coverId);
+      await cover.parent.create(recursive: true);
+      await cover.writeAsBytes([7, 7, 7]);
+      expect(await phone.export.onlyInCloud(), 2);
+      cloud.beforeDownload = (_) async => fail('nothing is downloaded');
+      final saved = <File>[];
+      final out =
+          await phone.export.exportPlain(Directory('${phone.dir.path}/tmp'), download: false, save: saveTo(saved, phone.dir));
+      expect((out.missing, out.saved), (2, true));
+      expect(asked, 0, reason: 'no token, no download');
+      expect({for (final e in ZipDecoder().decodeBytes(saved.single.readAsBytesSync())) e.name},
+          {'data.json', 'images/${video.coverId}.jpg'});
+      expect(image, isNot(video.coverId));
+    });
+
+    test('downloading, a sign-in failure nobody knows stops it, and says it can be done without them', () async {
+      await withMedia(a, day);
+      await a.sync.setDiariesOn(true);
+      await a.sync.setMediaOn(true);
+      await b.sync.setDiariesOn(true);
+      cloud.beforeDownload =
+          (_) async => throw const GoogleSignInException(code: GoogleSignInExceptionCode.unknownError);
+      final tmp = Directory('${b.dir.path}/tmp');
+      await expectLater(
+          b.export.exportPlain(tmp, download: true, save: (_, _) async => fail('nothing to save')),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', endsWith(ExportService.tryPhoneOnly))));
+      expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
     });
 
     test('a full phone still stops it, and its zip is gone', () async {
@@ -1042,7 +1100,7 @@ void main() {
       final tmp = Directory('${b.dir.path}/tmp');
       var asked = false;
       await expectLater(
-          b.export.exportPlain(tmp, save: (_, _) async => asked = true),
+          b.export.exportPlain(tmp, download: true, save: (_, _) async => asked = true),
           throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('空間不足'))));
       expect(asked, isFalse);
       expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
@@ -1054,7 +1112,7 @@ void main() {
       await a.store.save(DiaryInput(day: day, title: '一篇', body: DiaryBody.empty));
       final tmp = Directory('${a.dir.path}/tmp');
       File? offered;
-      final out = await a.export.exportPlain(tmp, save: (zip, _) async {
+      final out = await a.export.exportPlain(tmp, download: true, save: (zip, _) async {
         offered = zip;
         expect(zip.existsSync(), isTrue);
         return false;
@@ -1064,7 +1122,7 @@ void main() {
       expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
 
       await expectLater(
-          a.export.exportPlain(tmp, save: (zip, _) async => throw const FileSystemException('cannot write')),
+          a.export.exportPlain(tmp, download: true, save: (zip, _) async => throw const FileSystemException('cannot write')),
           throwsA(isA<FileSystemException>()));
       expect(tmp.listSync(recursive: true).whereType<File>(), isEmpty);
     });
@@ -1072,7 +1130,7 @@ void main() {
     test('import refuses a file that isn\'t encrypted unless the caller says it was confirmed', () async {
       await a.store.save(DiaryInput(day: day, title: '一篇', body: DiaryBody.empty));
       final saved = <File>[];
-      await a.export.exportPlain(Directory('${a.dir.path}/tmp'), save: saveTo(saved, a.dir));
+      await a.export.exportPlain(Directory('${a.dir.path}/tmp'), download: true, save: saveTo(saved, a.dir));
       final file = saved.single;
       await expectLater(b.export.open(file, Directory('${b.dir.path}/tmp')),
           throwsA(isA<ExportProblem>().having((e) => e.message, 'message', '這是不加密的匯出檔，需要先確認才能匯入')));
@@ -1095,6 +1153,54 @@ void main() {
       final text = File('${b.dir.path}/note.txt')..writeAsStringSync('hello');
       expect(await ExportService.kindOf(text), TransferKind.other);
       expect(await ExportService.kindOf(File('${b.dir.path}/nothing-here')), TransferKind.other);
+    });
+  });
+
+  group('what a file may put on the phone while it is taken apart', () {
+    File zipOf(String name, Map<String, List<int>> entries) {
+      final archive = Archive();
+      entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+      return File('${b.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    List<int> dataJson() => utf8.encode(jsonEncode({
+          'format_version': ExportService.formatVersion,
+          'user_name': null,
+          'diaries': [
+            {'id': 'd1', 'day': '$day', 'title': '一篇', 'body': DiaryBody.empty, 'created_at': 1, 'updated_at': 2},
+          ],
+        }));
+
+    test('a data.json that comes out bigger than the most it may be is refused', () async {
+      // Spaces: it compresses to almost nothing, and is still valid JSON.
+      final huge = [...dataJson(), ...List.filled(ExportService.dataJsonMax, 0x20)];
+      final file = zipOf('huge.zip', {'data.json': huge});
+      expect(file.lengthSync(), lessThan(1024 * 1024));
+      await expectLater(b.export.open(file, Directory('${b.dir.path}/tmp'), allowPlain: true),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+    });
+
+    test('everything in it together may not take more than the phone has free', () async {
+      final room = ExportService.importMargin + 10000;
+      final phone = await _Phone.create(cloud, freeBytes: () async => room);
+      addTearDown(phone.dispose);
+      final fits = zipOf('fits.zip', {'data.json': dataJson(), 'images/i1.jpg': List.filled(5000, 1)});
+      final opened = await phone.export.open(fits, Directory('${phone.dir.path}/tmp1'), allowPlain: true);
+      expect(File('${opened.images.path}/i1.jpg').lengthSync(), 5000);
+
+      final tooMuch = zipOf('much.zip', {
+        'data.json': dataJson(),
+        'images/i1.jpg': List.filled(5000, 1),
+        'videos/v1.mp4': List.filled(8000, 2),
+      });
+      await expectLater(phone.export.open(tooMuch, Directory('${phone.dir.path}/tmp2'), allowPlain: true),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', ExportService.incomplete)));
+
+      // The phone can't tell its room: nothing more than a full phone stops it.
+      final unknown = await _Phone.create(cloud, freeBytes: () async => throw StateError('no answer'));
+      addTearDown(unknown.dispose);
+      final all = await unknown.export.open(tooMuch, Directory('${unknown.dir.path}/tmp'), allowPlain: true);
+      expect(File('${all.videos.path}/v1.mp4').lengthSync(), 8000);
     });
   });
 }

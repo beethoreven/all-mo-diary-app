@@ -374,6 +374,26 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       return;
     }
     final service = ref.read(exportServiceProvider);
+    // Images and videos only in the cloud: the user chooses. An account that can't be signed in to any more
+    // may fail the downloads in ways that look like a network that is gone.
+    final inCloud = await service.onlyInCloud();
+    if (!mounted) return;
+    var download = false;
+    if (inCloud > 0) {
+      final choice = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          content: Text('有 $inCloud 個圖片或影片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？'),
+          actions: [
+            TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('只匯出手機上有的')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('下載後放進來')),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) return;
+      download = choice;
+    }
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
     final messenger = ScaffoldMessenger.maybeOf(context);
     void say(String text) => messenger
@@ -384,7 +404,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       final ({String name, int missing, bool saved}) out;
       try {
         tmp = await _tmp();
-        out = await service.exportPlain(tmp, save: (zip, name) async {
+        out = await service.exportPlain(tmp, download: download, save: (zip, name) async {
           final uri = await FilePicker.saveFileFromStream(
             fileName: name,
             // Streamed from the file: the whole of it would not fit in memory.

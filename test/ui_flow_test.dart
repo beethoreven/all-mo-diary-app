@@ -1435,6 +1435,9 @@ void main() {
         expect(find.textContaining(RegExp(r'製作時手機上大約需要 [\d.]+ (KB|MB) 的空間')), findsOneWidget);
         await tester.tap(find.text('我了解，仍要匯出'));
         await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pump();
+        expect(find.text('只匯出手機上有的'), findsNothing, reason: 'nothing only in the cloud: no choice');
       }
 
       picker.cancelSave = true;
@@ -1461,6 +1464,51 @@ void main() {
       await tester.tap(find.text('好'));
       await settle(tester);
       expect(await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))), isNotNull);
+    });
+
+    appTest('images only in the cloud: the user chooses; only what is on the phone never asks the cloud', (tester) async {
+      var asked = 0;
+      final body = jsonEncode([
+        {'insert': '有圖\n'},
+        {'insert': {DiaryBody.imageType: const ImageRef('only-in-cloud', 10, 10).encode()}},
+        {'insert': '\n'},
+      ]);
+      await pumpApp(tester, signedIn: true, diaries: [
+        DiaryInput(day: const Day(2026, 11, 10), title: '有圖', body: body),
+      ], overrides: [
+        syncWith(FakeCloud()),
+        exportServiceProvider.overrideWith((ref) => ExportService(
+            store: ref.watch(storeProvider),
+            sync: ref.watch(syncEngineProvider),
+            appVersion: () => '1.0.0',
+            cloud: ({required interactive}) {
+              asked++;
+              throw const NotSignedIn();
+            },
+            api: ref.watch(apiClientProvider))),
+      ]);
+      final service =
+          ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
+      await openPage(tester);
+      await tapSpace(tester, 20);
+      await tester.ensureVisible(plainButton());
+      await tester.pump();
+      await tester.tap(plainButton());
+      await settle(tester);
+      await tester.tap(find.text('我了解，仍要匯出'));
+      await settle(tester);
+      expect(find.text('有 1 個圖片或影片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？'), findsOneWidget);
+      expect(find.text('下載後放進來'), findsOneWidget);
+      expect(find.text('取消'), findsOneWidget);
+      await tester.tap(find.text('只匯出手機上有的'));
+      await waitFor(tester, () => find.textContaining('已存成不加密的檔案').evaluate().isNotEmpty);
+      expect(find.textContaining('有 1 個圖片或影片拿不到，沒有放進這個檔案。'), findsOneWidget);
+      expect([for (final e in ZipDecoder().decodeBytes(picker.saved!)) e.name], ['data.json']);
+      expect(asked, 0);
+      expect(service.step.value, isNull);
+      expect(scratch(), isEmpty);
+      await tester.tap(find.text('好'));
+      await settle(tester);
     });
 
     File picked(String name, List<int> bytes) =>
