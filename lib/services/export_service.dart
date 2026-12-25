@@ -15,6 +15,8 @@ import '../data/database.dart';
 import '../data/store.dart';
 import '../domain/diary.dart';
 import '../domain/mood.dart';
+import 'api_client.dart';
+import 'auth_service.dart';
 import 'drive_store.dart';
 import 'export_crypto.dart';
 import 'export_keys.dart';
@@ -106,6 +108,7 @@ class ExportService {
       required this.sync,
       required this.appVersion,
       required this.cloud,
+      required this.api,
       this.keepAwake,
       this.notice,
       this.freeBytes,
@@ -125,6 +128,9 @@ class ExportService {
   final Duration patience;
 
   final Store store;
+
+  /// Converts files in an older format (the server holds the conversions, one per version step).
+  final ApiClient api;
   final SyncEngine sync;
   final String Function() appVersion;
   final CloudStore Function({required bool interactive}) cloud;
@@ -136,8 +142,8 @@ class ExportService {
   static const imagesAtOnce = 6;
 
   /// The format of data.json, counted apart from the app version. An app refuses a newer file and asks
-  /// for an update; an older file is converted on the phone ([_upgrade]). What this export writes matches
-  /// the sample test/fixtures/export_v3.json.
+  /// for an update; an older file is converted by the server, one version at a time
+  /// (router-backend apps/all_mo_diary/export_formats/, whose samples/v3.json this export matches).
   /// - 1: app 1.0.0.
   /// - 2: app 1.1.0. Diaries may hold videos (`videos/` in the zip); data.json is unchanged.
   /// - 3: app 2.0.0. Each diary has a mood (a Mood code, or null for none).
@@ -591,7 +597,7 @@ class ExportService {
     }
     // An export's version is checked from its header, before decrypting; a package has only this one.
     if ((data['format_version']! as int) > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
-    return (data: _upgrade(data), images: imagesDir, videos: videosDir);
+    return (data: await _upgrade(data), images: imagesDir, videos: videosDir);
   }
 
   /// How many images and videos the diaries of [data] name (a video's cover is an image).
@@ -622,22 +628,32 @@ class ExportService {
     }
   }
 
-  /// [data] in the format this app writes. A file from an older app is brought up to it one version at a time,
-  /// on the phone: nothing is sent anywhere, and it needs neither the network nor a sign-in.
-  ///
-  /// ★ A new format adds its step here. The server's conversion (POST /api/v1/convert) is only for apps up to
-  ///   2.6.0, which know no format after 3: it stays there.
-  static Map<String, Object?> _upgrade(Map<String, Object?> data) {
-    final version = data['format_version']! as int;
-    if (version < 1) throw const ExportProblem(incomplete);
-    // 1 → 2: videos, which travel in the zip. data.json is the same.
-    // 2 → 3: every diary has a mood; older diaries have none.
-    if (version < 3) {
-      for (final diary in (data['diaries']! as List).whereType<Map>()) {
-        diary['mood'] = null;
-      }
+  /// A file in an older format: only its data.json goes to the server, which converts it one version
+  /// at a time and keeps nothing (images and videos never leave the phone). Needs the network and a
+  /// signed-in account; five a day per account.
+  Future<Map<String, Object?>> _upgrade(Map<String, Object?> data) async {
+    if (data['format_version'] == formatVersion) return data;
+    update('轉換舊格式');
+    final Map<String, dynamic> res;
+    try {
+      res = await api.convert(data);
+    } on NotSignedIn {
+      throw const ExportProblem('匯入舊格式的檔案需要先登入');
+    } on ApiError catch (e) {
+      AppLog.warn('import.convert_failed', {'status': e.status, 'code': e.code});
+      if (e.isDailyLimit) throw const ExportProblem('今天的格式轉換次數已經用完，請明天再試');
+      if (e.code == 'invalid_file') throw const ExportProblem('檔案內容不符合格式，無法匯入');
+      throw ExportProblem(e.message);
     }
-    return data..['format_version'] = formatVersion;
+    if ((res['missing'] as List? ?? const []).isNotEmpty) {
+      // No format has such a field yet; when one does, the app asks the user for it.
+      throw const ExportProblem('這個檔案缺少新版需要的資料，請更新 App 後再試');
+    }
+    final converted = res['data'];
+    if (res['format_version'] != formatVersion || converted is! Map || converted['diaries'] is! List) {
+      throw const ExportProblem('格式轉換的結果不對，請把這個問題回報給我們');
+    }
+    return converted.cast<String, Object?>();
   }
 
   /// Imports [files] one after another. A file that can't be imported is left out with its reason

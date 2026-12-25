@@ -161,6 +161,7 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     sync: ref.watch(syncEngineProvider),
     appVersion: () => ref.read(appVersionProvider),
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
+    api: ref.watch(apiClientProvider),
     keepAwake: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on, why: 'transfer'),
     notice: ref.watch(workNoticeProvider),
     freeBytes: () async {

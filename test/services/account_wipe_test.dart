@@ -8,6 +8,7 @@ import 'package:allmodiary/data/database.dart';
 import 'package:allmodiary/data/store.dart';
 import 'package:allmodiary/domain/diary.dart';
 import 'package:allmodiary/services/account_wipe.dart';
+import 'package:allmodiary/services/api_client.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/auth_service.dart';
 import 'package:allmodiary/services/daily_check.dart';
@@ -336,7 +337,8 @@ void main() {
         store: a.store,
         sync: a.sync,
         appVersion: () => '0.1.0',
-        cloud: ({required interactive}) => cloud);
+        cloud: ({required interactive}) => cloud,
+        api: ApiClient(baseUrl: ''));
     final wipe = AccountWipe(store: a.store, auth: a.auth, sync: a.sync, export: export, noBackupDir: noBackup());
     final wiping = wipe.signOutAndWipe();
     // The same moment, before anything was awaited: a second sign-out and an import are refused.
@@ -471,7 +473,8 @@ void main() {
         store: a.store,
         sync: a.sync,
         appVersion: () => '0.1.0',
-        cloud: ({required interactive}) => cloud);
+        cloud: ({required interactive}) => cloud,
+        api: ApiClient(baseUrl: ''));
     final wipe = AccountWipe(store: a.store, auth: a.auth, sync: a.sync, export: export, noBackupDir: noBackup())
       ..afterTables = () async {
         expect(export.begin('正在匯出'), isFalse);

@@ -26,7 +26,7 @@ all-mo-diary/                    ← meta repo，本身不部署
 └── router-backend/              ← 共用後端（Render），全心日記的 API 在 /all-mo-diary
 ```
 
-App 只在四件事上用到後端：每天一次的檢查（強制更新門檻、公告、字體清單）、意見回饋、用 Google 登入換 App 自己的通行證、登出所有裝置。日記文字不會送到後端。
+App 只在四件事上用到後端：每天一次的檢查（強制更新門檻、公告、字體清單）、意見回饋、用 Google 登入換 App 自己的通行證，以及匯入舊格式的匯出檔時轉換格式。只有最後這件事會把日記文字送到後端，而且轉完就丟、不保存。
 
 ### 日記只在使用者手上
 
@@ -50,9 +50,7 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 
 匯入另外接受沒加密的「轉移包」：內容相同的 zip，在電腦上做出來，用來把其他 App 的日記搬進來。App 自己不會匯出這種檔案。
 
-**格式版本**：檔案裡的 `data.json` 記著格式版本，跟 App 的版本號分開算（第 1 版是 App 1.0.0，第 2 版從 1.1.0 起多了影片，第 3 版從 2.0.0 起每篇多了心情）。比這支 App 新的檔案不能匯入，會請使用者先更新；比較舊的檔案由 App 在手機上一版一版轉成最新格式（1→2→3），轉換不需要網路。`test/fixtures/export_v3.json` 是目前格式的樣本，測試確認匯出的內容跟它一致。改格式時要一起改：`ExportService.formatVersion`、匯出寫的內容、`ExportService._upgrade` 多一步、換成新版的樣本。
-
-後端另外有一支轉換（`POST /api/v1/convert`），只給 2.6.0（含）以前的 App 用：那些版本把 `data.json` 送到後端轉，而且不認得第 3 版以後的格式，所以它停在第 3 版，不跟著改。
+**格式版本**：檔案裡的 `data.json` 記著格式版本，跟 App 的版本號分開算（第 1 版是 App 1.0.0，第 2 版從 1.1.0 起多了影片，第 3 版從 2.0.0 起每篇多了心情）。比這支 App 新的檔案不能匯入，會請使用者先更新；比較舊的檔案，App 只把 `data.json`（不含圖片與影片）送到後端，由後端一版一版轉成最新格式（1→2→3），轉完就丟、不保存，需要登入與網路，每個帳號每天 5 次。每一版的欄位定義、轉換程式與樣本檔都在 router-backend 的 `apps/all_mo_diary/export_formats/`；最新一版的樣本同時是這裡的 `test/fixtures/export_v3.json`，測試確認匯出的內容跟它一致。改格式時兩邊要一起改（做法寫在那個資料夾的 `__init__.py` 開頭）。
 
 一次可以選好幾個檔案，會一個接一個匯入。其中一個不能匯入（損壞、另一個帳號匯出的、不是匯出檔）時只略過那一個，其他照樣匯入，最後列出哪些沒匯入與原因。同一天手機上已有另一篇日記時，每個檔案各問一次。
 
@@ -194,7 +192,7 @@ all-mo-diary/                    ← meta repo, not deployed
 └── router-backend/              ← shared backend (Render); the all-mo-diary API is under /all-mo-diary
 ```
 
-The app uses the backend for four things only: a once-a-day check (forced-update threshold, announcement, font list), feedback, trading a Google sign-in for the app's own pass, and signing out of all devices. Diary text never goes to the backend.
+The app uses the backend for four things only: a once-a-day check (forced-update threshold, announcement, font list), feedback, trading a Google sign-in for the app's own pass, and converting the format when an old export file is imported. Only that last one sends diary text to the backend, which converts it and keeps nothing.
 
 ### Diaries Stay With the User
 
@@ -218,9 +216,7 @@ While it exports, imports, gets diaries back from the cloud or uploads a lot, th
 
 Import also takes a "transfer package": a zip with the same contents, not encrypted, made on a computer to bring diaries from another app. The app itself never exports one.
 
-**Format versions**: the file's `data.json` carries a format version, counted apart from the app version (1 is app 1.0.0, 2 added videos from 1.1.0, 3 added each diary's mood from 2.0.0). A file newer than the app can't be imported and the user is asked to update; an older file is converted on the phone, one version at a time (1→2→3); the conversion needs no network. `test/fixtures/export_v3.json` is a sample of the current format, and a test checks the export matches it. A format change means, together: `ExportService.formatVersion`, what the export writes, one more step in `ExportService._upgrade`, and a new sample.
-
-The backend also has a conversion (`POST /api/v1/convert`), only for apps up to 2.6.0: they send `data.json` there, and they know no format after 3, so it stays at format 3.
+**Format versions**: the file's `data.json` carries a format version, counted apart from the app version (1 is app 1.0.0, 2 added videos from 1.1.0, 3 added each diary's mood from 2.0.0). A file newer than the app can't be imported and the user is asked to update; for an older file the app sends only `data.json` (no images or videos) to the backend, which converts it one version at a time (1→2→3) and keeps nothing. That needs sign-in and a network, five times a day per account. Each version's field rules, converters and samples live in router-backend's `apps/all_mo_diary/export_formats/`; the latest sample is also `test/fixtures/export_v3.json` here, and a test checks the export matches it. A format change touches both sides (the steps are at the top of that folder's `__init__.py`).
 
 Several files can be picked at once and are imported one after another. A file that can't be imported (damaged, exported by another account, not an export) is left out on its own while the others still come in, and the end lists what was left out and why. When the phone already has another diary on the same day, each file is asked about separately.
 
