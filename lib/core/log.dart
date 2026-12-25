@@ -11,7 +11,7 @@ import 'constants.dart';
 /// 手機上的結構化記錄檔。只存在 App 私有空間,
 /// 不會自動上傳;使用者主動送出「遇到問題」的意見回饋時才附上。
 ///
-/// ★ 白名單寫法:只收事件代碼、數字與選項值,不收自由文字;錯誤訊息先遮蔽再截斷。
+/// ★ 白名單寫法:只收事件代碼、數字與選項值,不收自由文字;錯誤訊息只留第一行,先遮蔽再截斷。
 ///   不記日記的標題、內文與使用者名稱。
 /// - 同一個錯誤連續重複時只記一筆加上次數,避免錯誤迴圈把一週的記錄洗掉。
 /// - 只保留 7 天;記錄檔總共 2 MB 上限,超過時先刪最舊的。
@@ -55,10 +55,14 @@ abstract final class AppLog {
     _log('error', code, {
       ...fields,
       'type': error.runtimeType.toString(),
-      'msg': redact(error.toString()),
+      'msg': redact(_firstLine(error)),
       if (stack != null) 'stack': _shortStack(stack),
     }, allowText: true);
   }
+
+  /// 錯誤訊息的第一行:種類、原因與位置都在這裡。JSON 格式錯誤與資料庫錯誤從第二行起附上出錯的原文
+  /// (讀到的文字、寫入的值),可能是日記的內容。
+  static String _firstLine(Object error) => error.toString().trimLeft().split('\n').first;
 
   static void _log(String level, String code, Map<String, Object?> fields, {bool allowText = false}) {
     final clean = <String, Object?>{};
