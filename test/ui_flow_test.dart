@@ -1435,8 +1435,7 @@ void main() {
                 cloud: ({required interactive}) {
                   asked++;
                   throw const NotSignedIn();
-                },
-                api: ref.watch(apiClientProvider))),
+                })),
           ]);
       final service =
           ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
@@ -1501,8 +1500,7 @@ void main() {
             cloud: ({required interactive}) {
               asked++;
               throw const NotSignedIn();
-            },
-            api: ref.watch(apiClientProvider))),
+            })),
       ]);
       final service =
           ProviderScope.containerOf(tester.element(find.byType(AllMoDiaryApp)), listen: false).read(exportServiceProvider);
@@ -1587,7 +1585,6 @@ void main() {
         sync: ref.watch(syncEngineProvider),
         appVersion: () => '1.0.0',
         cloud: ({required interactive}) => throw const NotSignedIn(),
-        api: ref.watch(apiClientProvider),
         freeBytes: () async => free()));
 
     appTest('what the screen says of a file that unpacks too big, or that the phone has no room for', (tester) async {
