@@ -15,6 +15,7 @@ import '../../domain/font_catalog.dart';
 import '../../domain/mood.dart';
 import '../../domain/trim.dart';
 import '../../core/log.dart';
+import '../../services/photo_album.dart';
 import '../../services/video_service.dart';
 import '../../state/providers.dart';
 import '../theme.dart';
@@ -494,6 +495,10 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
       whyNot: (id) => sync.notHad[id],
       playing: (id, on) => on ? sync.playing.add(id) : sync.playing.remove(id),
       keepScreenOn: ref.read(videoServiceProvider).platform.keepScreenOn,
+      copyToAlbum: (id, kind) => const PhotoAlbum().save(
+          () => kind == MediaKind.video ? sync.resolveVideo(id) : sync.resolveImage(id),
+          ext: kind.ext,
+          mime: kind.mime),
     );
   }
 

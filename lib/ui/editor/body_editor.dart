@@ -10,6 +10,7 @@ import '../../core/constants.dart';
 import '../../core/time.dart';
 import '../../domain/diary.dart';
 import '../theme.dart';
+import 'save_to_album.dart';
 import 'video_player_page.dart';
 
 /// Opens a stored body in a Quill controller. A broken body opens empty rather than crashing.
@@ -126,7 +127,8 @@ class _ImageEmbedBuilder extends EmbedBuilder {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: ref.width / dpr),
         child: AspectRatio(
-            aspectRatio: ref.width / ref.height, child: _DiaryImage(key: ValueKey(ref.id), id: ref.id, media: media)),
+            aspectRatio: ref.width / ref.height,
+            child: _DiaryImage(key: ValueKey(ref.id), id: ref.id, media: media, savable: embedContext.readOnly)),
       ),
     );
   }
@@ -170,7 +172,7 @@ class _VideoEmbedBuilder extends EmbedBuilder {
                 // Whatever the cover shows (the picture, or that it needs the network), a tap plays.
                 onTap: () => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
                   fullscreenDialog: true,
-                  builder: (_) => VideoPlayerPage(id: ref.id, media: media),
+                  builder: (_) => VideoPlayerPage(id: ref.id, media: media, savable: embedContext.readOnly),
                 )),
               ),
               const IgnorePointer(
@@ -245,7 +247,14 @@ class _UnknownEmbedBuilder extends EmbedBuilder {
 ///   out (or a line is added above) Flutter would hand this one's state, with the file it looked up, to
 ///   the next image, which then shows the wrong picture.
 class _DiaryImage extends StatefulWidget {
-  const _DiaryImage({super.key, required this.id, required this.media, this.onTap, this.shown, this.fullScreen = false});
+  const _DiaryImage(
+      {super.key,
+      required this.id,
+      required this.media,
+      this.onTap,
+      this.shown,
+      this.fullScreen = false,
+      this.savable = false});
 
   final String id;
   final MediaSource media;
@@ -260,6 +269,9 @@ class _DiaryImage extends StatefulWidget {
 
   /// On the black page a tap on the image opens: a tap there does nothing more.
   final bool fullScreen;
+
+  /// Opened full screen, it can be saved to the phone's album.
+  final bool savable;
 
   @override
   State<_DiaryImage> createState() => _DiaryImageState();
@@ -331,7 +343,8 @@ class _DiaryImageState extends State<_DiaryImage> {
           onTap: other ??
               () => Navigator.of(context).push(MaterialPageRoute<void>(
                     fullscreenDialog: true,
-                    builder: (_) => _ImageViewer(id: widget.id, media: widget.media, shown: file),
+                    builder: (_) =>
+                        _ImageViewer(id: widget.id, media: widget.media, shown: file, savable: widget.savable),
                   )),
           child: image,
         );
@@ -341,11 +354,12 @@ class _DiaryImageState extends State<_DiaryImage> {
 }
 
 class _ImageViewer extends StatelessWidget {
-  const _ImageViewer({required this.id, required this.media, required this.shown});
+  const _ImageViewer({required this.id, required this.media, required this.shown, required this.savable});
 
   final String id;
   final MediaSource media;
   final File shown;
+  final bool savable;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -354,7 +368,8 @@ class _ImageViewer extends StatelessWidget {
             backgroundColor: Colors.black,
             foregroundColor: Colors.white,
             // The theme gives titles their own colour, which is dark in light mode.
-            title: const Text('圖片', style: TextStyle(color: Colors.white))),
+            title: const Text('圖片', style: TextStyle(color: Colors.white)),
+            actions: [if (savable) SaveToAlbumButton(save: () => media.saveToAlbum(id, MediaKind.image))]),
         body: InteractiveViewer(
           maxScale: 5,
           child: Center(child: _DiaryImage(id: id, media: media, shown: shown, fullScreen: true)),

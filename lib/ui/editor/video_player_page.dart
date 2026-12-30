@@ -9,7 +9,10 @@ import 'package:video_player/video_player.dart';
 
 import '../../core/log.dart';
 import '../../core/time.dart';
+import '../../domain/diary.dart' show MediaKind;
+import '../../services/photo_album.dart';
 import '../../services/sync_engine.dart' show Fetched;
+import 'save_to_album.dart';
 
 /// Where the diary body gets the files of its images and videos.
 class MediaSource {
@@ -19,7 +22,8 @@ class MediaSource {
       required this.videoProgress,
       required this.whyNot,
       required this.playing,
-      required this.keepScreenOn});
+      required this.keepScreenOn,
+      required this.copyToAlbum});
 
   /// The file to show for an image id: on the phone, cached, or downloaded from the cloud.
   /// null when it can't be had ([whyNot]).
@@ -39,6 +43,17 @@ class MediaSource {
 
   /// Keeps the screen from switching itself off while a video plays.
   final Future<void> Function(bool on) keepScreenOn;
+
+  /// Puts a copy of an image or video into the phone's photo album.
+  final Future<AlbumSave> Function(String id, MediaKind kind) copyToAlbum;
+
+  /// The same, and what to tell the user about it.
+  Future<String> saveToAlbum(String id, MediaKind kind) async => switch (await copyToAlbum(id, kind)) {
+        AlbumSave.saved => '已存到手機相簿',
+        AlbumSave.notHad => kind == MediaKind.video ? insteadOfVideo(id) : insteadOfImage(id),
+        AlbumSave.noRoom => '手機的空間不足，沒有存到相簿',
+        AlbumSave.failed => '沒有存到相簿，請再試一次',
+      };
 
   /// What to show in place of an image that can't be had. It says what would help: "needs the network"
   /// sends somebody who is signed out looking in the wrong place.
@@ -65,10 +80,13 @@ class MediaSource {
 /// Plays one diary video over the whole screen, with sound. The rest of the app is portrait only;
 /// this screen follows the phone when it is turned on its side, and goes back to portrait on leaving.
 class VideoPlayerPage extends StatefulWidget {
-  const VideoPlayerPage({super.key, required this.id, required this.media});
+  const VideoPlayerPage({super.key, required this.id, required this.media, this.savable = false});
 
   final String id;
   final MediaSource media;
+
+  /// It can be saved to the phone's album.
+  final bool savable;
 
   @override
   State<VideoPlayerPage> createState() => _VideoPlayerPageState();
@@ -192,6 +210,18 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                 style: IconButton.styleFrom(backgroundColor: Colors.black45),
                 icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
               ),
+            ),
+          if (widget.savable && _controls && _stage == _Stage.ready)
+            Positioned(
+              top: 4,
+              right: 4,
+              child: SaveToAlbumButton(
+                  save: () => widget.media.saveToAlbum(widget.id, MediaKind.video),
+                  style: IconButton.styleFrom(
+                      backgroundColor: Colors.black45,
+                      foregroundColor: Colors.white,
+                      disabledBackgroundColor: Colors.black45,
+                      disabledForegroundColor: Colors.white38)),
             ),
         ]),
       ),

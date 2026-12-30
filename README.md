@@ -76,6 +76,7 @@ App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 �
 
 - 圖片從相簿選進來時轉正、去掉 EXIF（包含拍攝地點），縮到畫面高度的 1/3。
 - 影片最長 2 分鐘，用 Media3 Transformer 剪長度並縮成跟圖片一樣的大小，不保留拍攝地點；第一個畫面存成封面圖，所以顯示日記不用先下載影片。Media3 的版本只寫在 `android/build.gradle.kts` 一個地方，App 自己的程式和 `video_player` 用同一版。
+- 檢視日記時點開的圖片與影片，可以複製一份到相簿的「全心日記」，檔案一個位元組都不改。Android 10 起這不用權限，所以由 `AlbumChannel.kt` 直接寫進系統的媒體庫，不用套件。複製出去的那一份跟 App 分開，App 不會刪它。
 
 ### 從網路來的東西都有上限
 
@@ -92,6 +93,7 @@ App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 �
 | `lib/domain/` | 日記內文（Quill Delta）、搜尋與篩選、月曆格子、字體清單 |
 | `lib/services/` | 登入、後端呼叫、每日檢查、雲端同步、匯出匯入與加密、字體、圖片、影片、意見回饋、暫存區清理 |
 | `lib/ui/` | 頂部列與頁籤、行事曆、篩選、搜尋、日記畫面（新建／檢視／編輯）、設定、強制更新畫面 |
+| `android/.../AlbumChannel.kt` | 把圖片與影片複製到手機相簿 |
 | `android/.../VideoChannel.kt` | 影片的 Android 程式：系統相簿選擇器、剪長度與縮小、取單一畫面 |
 | `test/`、`integration_test/` | 單元與畫面流程測試；影片的整合測試 |
 
@@ -242,6 +244,7 @@ The data on the phone belongs to the first account that signed in on it; signing
 
 - Images picked from the gallery are rotated upright, stripped of EXIF (including location) and scaled to a third of the screen height.
 - Videos are at most 2 minutes, trimmed and scaled to the image size with Media3 Transformer, without location; the first frame is saved as a cover image, so a diary shows without downloading its videos. The Media3 version is set in one place only, `android/build.gradle.kts`, shared by the app's own code and `video_player`.
+- Images and videos opened while viewing a diary can be copied to the phone's album (全心日記), byte for byte. From Android 10 on that needs no permission, so `AlbumChannel.kt` writes to the system's media store itself, without a package. The copy is separate from the app, which never deletes it.
 
 ### Everything From the Network Has a Limit
 
@@ -258,6 +261,7 @@ The data on the phone belongs to the first account that signed in on it; signing
 | `lib/domain/` | Diary content (Quill Delta), search and filters, calendar grid, font list |
 | `lib/services/` | Sign-in, backend calls, daily check, cloud sync, export/import and encryption, fonts, images, videos, feedback, cache clean-up |
 | `lib/ui/` | Top bar and tabs, calendar, filters, search, diary screens (new / view / edit), settings, forced-update screen |
+| `android/.../AlbumChannel.kt` | Copies images and videos to the phone's album |
 | `android/.../VideoChannel.kt` | The app's Android video code: system gallery picker, trimming and scaling, single frames |
 | `test/`, `integration_test/` | Unit and screen-flow tests; video integration tests |
 

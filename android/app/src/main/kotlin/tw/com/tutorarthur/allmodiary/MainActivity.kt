@@ -10,6 +10,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         DiagnosticsChannel(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
+        AlbumChannel(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
         WorkService.register(this, flutterEngine.dartExecutor.binaryMessenger)
         video = VideoChannel(this).also { it.register(flutterEngine.dartExecutor.binaryMessenger) }
     }

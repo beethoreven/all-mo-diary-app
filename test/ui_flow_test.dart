@@ -1063,6 +1063,20 @@ void main() {
       expect(find.text('編輯'), findsOneWidget, reason: 'back on the diary');
     });
 
+    appTest('a video is saved to the phone\'s album from the player; a full phone says so', (tester) async {
+      final given = _albumOf(tester, code: 'no_room');
+      final (store, ref) = await pumpWithVideoDiary(tester);
+      await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
+      await settle(tester);
+      await tester.tap(find.byTooltip('存到手機相簿'));
+      await settle(tester);
+      expect(given.single, containsPair('path', store.videoFile(ref.id).path));
+      expect(given.single, containsPair('mime', 'video/mp4'));
+      expect(find.text('手機的空間不足，沒有存到相簿'), findsOneWidget);
+      await tester.tap(find.byTooltip('返回'));
+      await settle(tester);
+    });
+
     appTest('a video that is only in the cloud says what it takes to play it', (tester) async {
       final (store, ref) = await pumpWithVideoDiary(tester);
       await tester.runAsync(() => store.videoFile(ref.id).delete());
@@ -1179,6 +1193,28 @@ void main() {
       await settle(tester);
       expect(find.descendant(of: find.byType(InteractiveViewer), matching: find.textContaining('需要網路才能顯示')),
           findsOneWidget);
+    });
+
+    appTest('is saved to the phone\'s album from the full screen while viewing, not while editing', (tester) async {
+      final given = _albumOf(tester);
+      final file = File('${images.path}/shown.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      await pumpWithImage(tester, (_) async => file);
+      await tester.tap(drawn());
+      await settle(tester);
+      await tester.tap(find.byTooltip('存到手機相簿'));
+      await settle(tester);
+      expect(given.single, containsPair('path', file.path));
+      expect(given.single, containsPair('mime', 'image/jpeg'));
+      expect(find.text('已存到手機相簿'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('關閉'));
+      await settle(tester);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      expect(find.byTooltip('存到手機相簿'), findsNothing);
     });
 
     appTest('taken out while editing: the one after it goes on showing its own picture', (tester) async {
@@ -2285,6 +2321,19 @@ class _ImagesFrom extends SyncEngine {
 
   @override
   Future<File?> resolveImage(String id) => find(id);
+}
+
+/// What 「存到手機相簿」 hands to the phone from here on; it answers with [code] when given (a failure).
+List<Map<Object?, Object?>> _albumOf(WidgetTester tester, {String? code}) {
+  const channel = MethodChannel('tw.com.tutorarthur.allmodiary/album');
+  final given = <Map<Object?, Object?>>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+    given.add(call.arguments as Map);
+    if (code != null) throw PlatformException(code: code);
+    return null;
+  });
+  addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+  return given;
 }
 
 /// A sync engine that finds two files missing in the cloud when the switch is turned off.
