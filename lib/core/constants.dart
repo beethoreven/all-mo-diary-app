@@ -11,6 +11,9 @@ abstract final class Limits {
   /// Search text: 10 characters for now, to be tuned against the real layout width.
   static const searchMaxChars = 10;
 
+  /// Images added in one go. A diary itself takes any number.
+  static const imagesAtOnce = 10;
+
   /// Years the calendar, filter and date picker offer.
   static const yearMin = 2020;
   static const yearMax = 2080;

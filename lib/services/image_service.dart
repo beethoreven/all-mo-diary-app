@@ -1,14 +1,39 @@
+import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../core/constants.dart';
+import '../core/log.dart';
 import '../data/store.dart';
 import '../domain/diary.dart';
 import 'cache_leftovers.dart';
 
-/// Adding a picture to a diary.
+/// What came back from the photo library: the picker's copies, nothing is stored yet.
+class PickedImages {
+  const PickedImages(this.paths, {this.over = 0});
+
+  /// In the order they were chosen.
+  final List<String> paths;
+
+  /// How many were chosen beyond [Limits.imagesAtOnce]; these are left out.
+  final int over;
+
+  /// What to tell the user after adding them; null when every one was added.
+  String? summary({required int failed}) {
+    if (failed > 0 && failed == paths.length && over == 0) return '加入圖片沒有成功，請再試一次';
+    final parts = [
+      if (over > 0) '一次最多加入 ${Limits.imagesAtOnce} 張，多選的 $over 張沒有加入',
+      if (failed > 0) '有 $failed 張沒有加入，請再試一次',
+    ];
+    return parts.isEmpty ? null : parts.join('。');
+  }
+}
+
+/// Adding pictures to a diary.
 ///
 /// - Only from the phone's photo library (the system picker; no permission to read the whole library).
 /// - Whatever the original size: height = 1/3 of the screen height, width by the original ratio;
@@ -26,17 +51,41 @@ class ImageService {
 
   static const quality = 85;
 
-  /// Picks one picture and stores it. [screen] is the screen size in physical pixels.
-  /// Returns null when the user backs out of the picker.
-  Future<ImageRef?> pick(ui.Size screen) async {
-    final picked = await _picker.pickImage(source: ImageSource.gallery, requestFullMetadata: false);
-    if (picked == null) return null;
-    try {
-      return await storeShrunk(await picked.readAsBytes(), screen);
-    } finally {
-      // The full-size original, EXIF included, stored or not.
-      await _leftovers.removePicked(picked.path);
+  /// Lets the user pick up to [Limits.imagesAtOnce]. Nothing in it when they back out. Hand it to
+  /// [discard] when done with it.
+  ///
+  /// Not every Android version's picker keeps to the limit, so more can come back than asked for.
+  Future<PickedImages> pick() async {
+    final chosen = [
+      for (final x in await _picker.pickMultiImage(limit: Limits.imagesAtOnce, requestFullMetadata: false)) x.path,
+    ];
+    for (final path in chosen.skip(Limits.imagesAtOnce)) {
+      await _leftovers.removePicked(path);
     }
+    return PickedImages(chosen.take(Limits.imagesAtOnce).toList(), over: max(0, chosen.length - Limits.imagesAtOnce));
+  }
+
+  /// The full-size originals, EXIF included, whether they were stored or not.
+  Future<void> discard(PickedImages picked) async {
+    for (final path in picked.paths) {
+      await _leftovers.removePicked(path);
+    }
+  }
+
+  /// Stores [picked] one after the other (several large photos at once would take too much memory), in the
+  /// same order. One that fails is left out and doesn't stop the others. [screen] is the screen size in
+  /// physical pixels; [onDone] hears how many are finished.
+  Future<List<ImageRef>> addAll(PickedImages picked, ui.Size screen, {void Function(int done)? onDone}) async {
+    final added = <ImageRef>[];
+    for (final (i, path) in picked.paths.indexed) {
+      try {
+        added.add(await storeShrunk(await File(path).readAsBytes(), screen));
+      } catch (e, st) {
+        AppLog.error('image.add_failed', e, st);
+      }
+      onDone?.call(i + 1);
+    }
+    return added;
   }
 
   /// The pixel size to store a [width]×[height] (upright) picture at on a [screen]-sized display.

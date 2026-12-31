@@ -6,6 +6,7 @@ import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/constants.dart';
+import '../../core/log.dart';
 import '../../core/text.dart';
 import '../../core/time.dart';
 import '../../data/database.dart';
@@ -14,7 +15,7 @@ import '../../domain/diary.dart';
 import '../../domain/font_catalog.dart';
 import '../../domain/mood.dart';
 import '../../domain/trim.dart';
-import '../../core/log.dart';
+import '../../services/image_service.dart';
 import '../../services/photo_album.dart';
 import '../../services/video_service.dart';
 import '../../state/providers.dart';
@@ -22,6 +23,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mood.dart';
 import 'body_editor.dart';
+import 'picture_progress.dart';
 import 'toolbar.dart';
 import 'video_player_page.dart';
 import 'video_progress.dart';
@@ -417,23 +419,36 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     _draftDirty = true;
   }
 
-  Future<void> _addImage() async {
+  /// Adds pictures from the photo library where the cursor is, in the order they were chosen.
+  Future<void> _addImages() async {
     final body = _body;
     if (body == null || _busy) return;
     final mq = MediaQuery.of(context);
     final screen = Size(mq.size.width * mq.devicePixelRatio, mq.size.height * mq.devicePixelRatio);
-    final at = body.selection;
+    final images = ref.read(imageServiceProvider);
+    var at = body.selection;
     setState(() => _busy = true);
+    var picked = const PickedImages([]);
     try {
-      final image = await ref.read(imageServiceProvider).pick(screen);
-      if (image == null || !mounted) return;
-      final start = at.isValid ? at.start : body.document.length - 1;
-      final length = at.isValid ? at.end - at.start : 0;
-      body.replaceText(start, length, CustomBlockEmbed(DiaryBody.imageType, image.encode()),
-          TextSelection.collapsed(offset: start + 1));
-    } catch (_) {
+      picked = await images.pick();
+      if (picked.paths.isEmpty || !mounted) return;
+      final added = await runWithPictureProgress(context,
+          total: picked.paths.length, work: (onDone) => images.addAll(picked, screen, onDone: onDone));
+      if (added == null || !mounted) return;
+      for (final image in added) {
+        final start = at.isValid ? at.start : body.document.length - 1;
+        final length = at.isValid ? at.end - at.start : 0;
+        body.replaceText(start, length, CustomBlockEmbed(DiaryBody.imageType, image.encode()),
+            TextSelection.collapsed(offset: start + 1));
+        at = body.selection;
+      }
+      final text = picked.summary(failed: picked.paths.length - added.length);
+      if (text != null) toast(context, text, duration: const Duration(seconds: 4));
+    } catch (e, st) {
+      AppLog.error('image.add_failed', e, st);
       if (mounted) toast(context, '加入圖片沒有成功，請再試一次');
     } finally {
+      await images.discard(picked);
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -531,7 +546,7 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
                   if (_editing)
                     DiaryToolbar(
                         controller: body,
-                        onAddImage: _addImage,
+                        onAddImage: _addImages,
                         onAddVideo: _addVideo,
                         fonts: _fontChoices,
                         onFontPicked: _onFontPicked),

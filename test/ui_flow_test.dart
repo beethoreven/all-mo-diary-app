@@ -17,7 +17,9 @@ import 'package:allmodiary/services/diagnostics.dart';
 import 'package:allmodiary/services/export_crypto.dart';
 import 'package:allmodiary/services/export_service.dart';
 import 'package:allmodiary/services/font_manager.dart';
+import 'package:allmodiary/services/cache_leftovers.dart';
 import 'package:allmodiary/services/housekeeping.dart';
+import 'package:allmodiary/services/image_service.dart';
 import 'package:allmodiary/services/sync_engine.dart';
 import 'package:allmodiary/services/video_service.dart';
 import 'package:allmodiary/state/providers.dart';
@@ -33,6 +35,7 @@ import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -41,7 +44,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:image_picker/image_picker.dart' show XFile;
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
@@ -51,6 +53,7 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 
 import 'fake_video_player.dart';
 import 'services/fake_cloud.dart';
+import 'services/fake_pictures.dart';
 import 'services/fake_video.dart';
 
 /// "Now" in tests: 2026-11-11 12:00 in Taipei, whatever the computer's time zone.
@@ -839,6 +842,53 @@ void main() {
     expect(find.text('未確認授權'), findsOneWidget);
     expect(find.byTooltip('安裝字體'), findsNWidgets(2));
     expect(find.byTooltip('刪除字體'), findsOneWidget);
+  });
+
+  appTest('several pictures at once are put where the cursor is, in the order chosen', (tester) async {
+    final phone = FlutterImageCompressPlatform.instance;
+    FlutterImageCompressPlatform.instance = FakeCompress();
+    addTearDown(() => FlutterImageCompressPlatform.instance = phone);
+    final cache = Directory('${noBackup.path}/picker');
+    final paths = (await tester.runAsync(() async => [
+          for (final width in [40, 50, 60])
+            (File('${cache.path}/3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c$width/IMG.png')
+                  ..createSync(recursive: true)
+                  ..writeAsBytesSync(await pngOf(width, 30)))
+                .path,
+        ]))!;
+    final store = await pumpApp(tester, overrides: [
+      imageServiceProvider.overrideWith((ref) => ImageService(ref.watch(storeProvider),
+          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache))),
+    ]);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
+    await settle(tester);
+    await tester.enterText(find.widgetWithText(TextField, '標題'), '有圖片的一天');
+    final body = tester.widget<QuillEditor>(find.byType(QuillEditor)).controller;
+    body.replaceText(0, 0, '前XX後', const TextSelection(baseOffset: 1, extentOffset: 3));
+    await tester.pump();
+    final button = find.byIcon(Icons.image_outlined);
+    await tester.scrollUntilVisible(button, 120,
+        scrollable: find.descendant(of: find.byType(DiaryToolbar), matching: find.byType(Scrollable)));
+    await tester.ensureVisible(button);
+    await tester.pump();
+    await tester.tap(button);
+    await settle(tester);
+    // Three pictures take more turns than settle waits for, and a bar that stands still schedules no frame.
+    bool busy() => tester.widget<FilledButton>(find.widgetWithText(FilledButton, '儲存')).onPressed == null;
+    for (var i = 0; i < 20 && busy(); i++) {
+      await settle(tester);
+    }
+    expect(busy(), isFalse);
+    expect(find.text('正在加入圖片'), findsNothing, reason: 'the dialog closes when the work is done');
+    await tester.tap(find.text('儲存'));
+    await settle(tester);
+
+    final saved = (await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 11))))!.body;
+    final inserted = [for (final op in jsonDecode(saved) as List) (op as Map)['insert']];
+    expect((inserted.first, inserted.last), ('前', '後\n'), reason: 'they replace what was selected, and nothing else');
+    final widths = RegExp(r'"w\D+(\d+)').allMatches(saved.replaceAll(r'\', '')).map((m) => m[1]);
+    expect(widths, ['40', '50', '60']);
+    expect(cache.listSync(), isEmpty);
   });
 
   group('videos', () {
