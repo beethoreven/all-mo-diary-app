@@ -85,6 +85,9 @@ flutter:
     # the in-app "open source licences" page. Only this file, not all of assets/fonts/.
     - assets/fonts/OFL.txt
     - assets/texts/
+    # A face for every mood (<Mood.code>.png, none.png) and their licence. Pictures drawn from Noto Color
+    # Emoji, not the phone's own emoji: Android 11 and 12 have no 🫥 (Emoji 14).
+    - assets/moods/
   fonts:
     # Noto Sans TC (SIL Open Font License 1.1), variable weight.
     - family: NotoSansTC

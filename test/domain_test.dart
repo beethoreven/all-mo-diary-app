@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:allmodiary/core/text.dart';
@@ -228,9 +229,13 @@ void main() {
     for (final m in Mood.values) {
       expect(Mood.tryParse(m.code), m);
     }
+    expect(Mood.values.map((m) => m.code).toSet(), hasLength(Mood.values.length));
+    for (final code in ['none', ...Mood.values.map((m) => m.code)]) {
+      expect(File('assets/moods/$code.png').existsSync(), isTrue, reason: 'a face for $code');
+    }
     expect(Mood.tryParse(null), isNull);
     expect(Mood.tryParse('sleepy'), isNull);
     expect(Mood.tryParse(3), isNull);
-    expect(Mood.values.map((m) => m.label), ['平靜', '開心', '憤怒', '憂鬱', '難受', '緊張']);
+    expect(Mood.values.map((m) => m.label), ['平靜', '開心', '憤怒', '憂鬱', '難受', '緊張', '愉悅', '好笑', '幸福', '可愛', '累累', '感動']);
   });
 }

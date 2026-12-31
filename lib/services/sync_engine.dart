@@ -40,9 +40,9 @@ abstract final class SyncKeys {
   /// When the user name was last changed on this phone (ms), to compare with the cloud copy.
   static const profileUpdatedAt = 'profile_updated_at';
 
-  /// '1' after an upgrade that added a field to diaries (schema 5, after mood): the next diary sync downloads
-  /// every cloud diary that is as new as the one here and not changed here, because an older app
-  /// stored it without that field. Set by the database migration; cleared once the sync succeeds.
+  /// '1' after an upgrade that added a field to diaries or moods to choose from (schema 5 and 7): the next
+  /// diary sync downloads every cloud diary that is as new as the one here and not changed here, because an
+  /// older app stored it without them. Set by the database migration; cleared once the sync succeeds.
   static const refetchDiaries = 'sync_refetch_diaries';
 
   /// The Taiwan day the cloud's images and videos were last compared with the diaries (_reconcile).

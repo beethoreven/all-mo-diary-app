@@ -33,10 +33,12 @@ Future<void> main() async {
     AppLog.error('dart.uncaught', error, stack);
     return true;
   };
-  // The bundled font isn't a pub package, so its licence must be registered by hand
+  // The bundled fonts aren't pub packages, so their licences must be registered by hand
   // (SIL OFL 1.1 requires shipping the notice with the font).
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(const ['Noto Sans TC'], await rootBundle.loadString('assets/fonts/OFL.txt'));
+    // The mood faces are pictures drawn from this font.
+    yield LicenseEntryWithLineBreaks(const ['Noto Color Emoji'], await rootBundle.loadString('assets/moods/OFL.txt'));
   });
   // Portrait only for now.
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
