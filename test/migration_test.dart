@@ -150,7 +150,7 @@ void main() {
       });
       addTearDown(store.db.close);
       expect(await store.syncedMedia(), on ? {'up': null} : isEmpty);
-      expect(await store.getSetting(SyncKeys.refetchDiaries), isNull);
+      expect(await store.getSetting(SyncKeys.refetchDiaries), '1', reason: 'it knew only the first six moods');
     });
   }
 }

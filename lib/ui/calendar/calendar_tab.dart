@@ -13,7 +13,7 @@ import '../widgets/common.dart';
 import '../widgets/mood.dart';
 
 /// Tab 1: the calendar. Month header, swipe left/right to change month.
-/// A day with a diary shows a dot: the mood's colour and word, or a plain blue dot when no mood is
+/// A day with a diary shows the mood's face and word, or the dotted face alone when no mood is
 /// chosen. Tapping an empty day opens a new diary,
 /// tapping a day with a diary opens it for viewing.
 class CalendarTab extends ConsumerStatefulWidget {
@@ -307,18 +307,21 @@ class _DayCell extends StatelessWidget {
               if (diary != null)
                 Flexible(
                   child: Padding(
-                    padding: const EdgeInsets.only(top: 4),
+                    padding: const EdgeInsets.only(top: 2),
                     // Shrinks instead of overflowing on small screens or large system font sizes.
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
-                      // No mood: the dot with two full-width spaces in place of the word, so it sits
-                      // exactly where a mood's dot does.
-                      child: MoodTag(
-                        mood: diary!.mood,
-                        label: diary!.mood == null ? '　　' : null,
-                        dotSize: 7,
-                        gap: 3,
-                        style: t.labelSmall!.copyWith(fontSize: 11, color: c.text),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          MoodFace(mood: diary!.mood, size: 28),
+                          // No mood: an empty line in place of the word, so the face sits exactly where a
+                          // mood's does.
+                          Text(
+                            diary!.mood?.label ?? '　',
+                            style: t.labelSmall!.copyWith(fontSize: 11, color: c.text),
+                          ),
+                        ],
                       ),
                     ),
                   ),

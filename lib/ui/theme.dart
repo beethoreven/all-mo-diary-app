@@ -20,12 +20,11 @@ class AppColors extends ThemeExtension<AppColors> {
     required this.accentSoft,
     required this.todayBg,
     required this.todayText,
-    required this.diaryDot,
     required this.danger,
   });
 
   final Color bg, surface, surface2, border, text, text2, muted;
-  final Color accent, accentFill, onAccent, accentSoft, todayBg, todayText, diaryDot, danger;
+  final Color accent, accentFill, onAccent, accentSoft, todayBg, todayText, danger;
 
   static const light = AppColors(
     bg: Color(0xFFFBF8F1),
@@ -41,7 +40,6 @@ class AppColors extends ThemeExtension<AppColors> {
     accentSoft: Color(0xFFFCEFC4),
     todayBg: Color(0xFFF6D365),
     todayText: Color(0xFF332800),
-    diaryDot: Color(0xFF2F6FDB),
     danger: Color(0xFFBC4339),
   );
 
@@ -59,7 +57,6 @@ class AppColors extends ThemeExtension<AppColors> {
     accentSoft: Color(0xFF3D3420),
     todayBg: Color(0xFFF6D365),
     todayText: Color(0xFF2E2400),
-    diaryDot: Color(0xFF7FB0FF),
     danger: Color(0xFFF59A92),
   );
 

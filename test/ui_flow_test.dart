@@ -285,7 +285,7 @@ void main() {
     });
   });
 
-  appTest('tap an empty day → write → save → view; the calendar shows a plain dot', (tester) async {
+  appTest('tap an empty day → write → save → view; the calendar shows the dotted face', (tester) async {
     final store = await pumpApp(tester);
     expect(find.text('日記'), findsNothing);
     await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
@@ -308,7 +308,7 @@ void main() {
 
     await tester.tap(find.text('返回'));
     await settle(tester);
-    // No mood: a dot without a word.
+    // No mood: the dotted face without a word.
     expect(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），有日記$')), findsOneWidget);
     expect(find.text('日記'), findsNothing);
     expect(find.text('無'), findsNothing);
@@ -375,7 +375,7 @@ void main() {
     Future<void> pick(WidgetTester tester, String from, String to) async {
       await tester.tap(find.bySemanticsLabel('心情：$from'));
       await settle(tester);
-      for (final word in ['無', '平靜', '開心', '憤怒', '憂鬱', '難受', '緊張']) {
+      for (final word in ['無', '平靜', '開心', '憤怒', '憂鬱', '難受', '緊張', '愉悅', '好笑', '幸福', '可愛', '累累', '感動']) {
         expect(find.text(word), findsWidgets, reason: 'the list offers $word');
       }
       await tester.tap(find.text(to).last);
@@ -413,14 +413,14 @@ void main() {
       await settle(tester);
       await tester.tap(find.text('編輯'));
       await settle(tester);
-      await pick(tester, '平靜', '難受');
+      await pick(tester, '平靜', '感動');
       await tester.tap(find.text('取消'));
       await settle(tester);
       expect(find.text('要放棄這次的修改嗎？'), findsOneWidget);
       await tester.tap(find.text('繼續寫'));
       await settle(tester);
 
-      await pick(tester, '難受', '無');
+      await pick(tester, '感動', '無');
       await tester.tap(find.text('儲存'));
       await settle(tester);
       expect(find.text('無'), findsNothing, reason: 'viewing shows nothing when no mood is chosen');
@@ -428,14 +428,14 @@ void main() {
       expect(saved!.mood, isNull);
     });
 
-    appTest('on the calendar a plain dot sits where a mood dot does', (tester) async {
+    appTest('on the calendar the face of no mood sits where a mood face does', (tester) async {
       await pumpApp(tester, diaries: [
         DiaryInput(day: const Day(2026, 11, 3), title: '沒心情', body: DiaryBody.empty),
         DiaryInput(day: const Day(2026, 11, 4), title: '有心情', body: DiaryBody.empty, mood: Mood.nervous),
       ]);
-      Offset dotIn(String day) => tester.getCenter(find.descendant(
-          of: find.bySemanticsLabel(RegExp('^2026/11/$day')), matching: find.byType(MoodDot)));
-      final plain = dotIn('03'), mood = dotIn('04');
+      Offset faceIn(String day) => tester.getCenter(find.descendant(
+          of: find.bySemanticsLabel(RegExp('^2026/11/$day')), matching: find.byType(MoodFace)));
+      final plain = faceIn('03'), mood = faceIn('04');
       expect(plain.dy, mood.dy);
       final cell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/03')));
       final moodCell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/04')));
@@ -1166,7 +1166,11 @@ void main() {
       await settle(tester);
     }
 
-    Finder drawn() => find.byWidgetPredicate((w) => w is RawImage && w.image != null);
+    // Not the face of the mood next to the title.
+    Finder drawn() => find.byElementPredicate((e) =>
+        e.widget is RawImage &&
+        (e.widget as RawImage).image != null &&
+        e.findAncestorWidgetOfExactType<MoodFace>() == null);
 
     // The sync deletes an uploaded image from the phone, and Android may clear the cache, at any moment.
     appTest('whose file was gone before it was drawn is looked up again by itself, under the same name too',

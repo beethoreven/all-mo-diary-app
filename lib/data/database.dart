@@ -126,7 +126,7 @@ class AppDb extends _$AppDb {
       ));
 
   @override
-  int get schemaVersion => 6;
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -155,10 +155,11 @@ class AppDb extends _$AppDb {
             await m.addColumn(diaries, diaries.mood);
             await m.addColumn(drafts, drafts.mood);
           }
-          if (from < 5) {
-            // Version 5 changes no table. An older app may have downloaded a diary that has a mood
-            // and stored it without one, as up to date as the cloud copy; app 2.0.0 shipped schema 4
-            // without this. The next sync downloads every such diary once more (SyncKeys.refetchDiaries).
+          if (from < 7) {
+            // Versions 5 and 7 change no table. An older app may have downloaded a diary with a mood it
+            // doesn't know (any mood before app 2.0.0; the six added in schema 7 before that) and stored
+            // it without one, as up to date as the cloud copy. The next sync downloads every such diary
+            // once more (SyncKeys.refetchDiaries).
             await customStatement(
                 "INSERT INTO settings (key, value) VALUES ('sync_refetch_diaries', '1') ON CONFLICT (key) DO NOTHING");
           }

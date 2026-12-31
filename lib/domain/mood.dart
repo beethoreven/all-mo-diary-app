@@ -5,7 +5,13 @@ enum Mood {
   angry('angry', '憤怒'),
   gloomy('gloomy', '憂鬱'),
   upset('upset', '難受'),
-  nervous('nervous', '緊張');
+  nervous('nervous', '緊張'),
+  joyful('joyful', '愉悅'),
+  funny('funny', '好笑'),
+  blissful('blissful', '幸福'),
+  cute('cute', '可愛'),
+  tired('tired', '累累'),
+  touched('touched', '感動');
 
   const Mood(this.code, this.label);
 
