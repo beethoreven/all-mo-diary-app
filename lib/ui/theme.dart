@@ -194,12 +194,6 @@ ThemeData buildTheme(Brightness brightness) {
         minimumSize: WidgetStateProperty.all(const Size(48, 44)),
       ),
     ),
-    snackBarTheme: SnackBarThemeData(
-      behavior: SnackBarBehavior.floating,
-      backgroundColor: c.surface2,
-      contentTextStyle: s(14, 400, c.text),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-    ),
     listTileTheme: ListTileThemeData(iconColor: c.text2, textColor: c.text, minVerticalPadding: 12),
   );
 }

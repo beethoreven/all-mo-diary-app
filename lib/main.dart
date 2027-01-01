@@ -48,7 +48,8 @@ Future<void> main() async {
       imagesDir: Directory(p.join(support.path, 'images')),
       videosDir: Directory(p.join(support.path, 'videos')),
       cacheDir: Directory(p.join(cache.path, 'images')),
-      videoCacheDir: Directory(p.join(cache.path, 'videos')));
+      videoCacheDir: Directory(p.join(cache.path, 'videos')),
+      downloadDir: Directory(p.join(support.path, 'work', 'download')));
   // The downloadable fonts aren't in the build: their source and licence statements come with the
   // font list, so they are read from the list on the phone whenever the licence page opens.
   LicenseRegistry.addLicense(() => fontLicenses(() => DailyCheckService.storedFonts(store)));

@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'state/providers.dart';
 import 'ui/gate.dart';
 import 'ui/theme.dart';
+import 'ui/widgets/toast.dart';
 
 class AllMoDiaryApp extends ConsumerWidget {
   const AllMoDiaryApp({super.key});
@@ -27,6 +28,7 @@ class AllMoDiaryApp extends ConsumerWidget {
         ...GlobalMaterialLocalizations.delegates,
         FlutterQuillLocalizations.delegate,
       ],
+      builder: (context, child) => ToastHost(child: child!),
       home: const AppGate(),
     );
   }

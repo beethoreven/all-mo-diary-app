@@ -932,6 +932,17 @@ void main() {
     expect(cloud.files[inCloud('$id.jpg')]!.bytes, bytes);
   });
 
+  test('Android emptying the cache folder doesn\'t break off a download under way', () async {
+    final id = await oneImage();
+    await a.store.dropCached(id, MediaKind.image);
+    await a.store.cacheDir.create(recursive: true);
+    cloud.beforeDownload = (_) async => a.store.cacheDir.deleteSync(recursive: true);
+    final file = await a.sync.resolveImage(id);
+    cloud.beforeDownload = null;
+    expect(await file!.readAsBytes(), bytes);
+    expect(a.store.downloadDir.listSync(), isEmpty);
+  });
+
   test('while the cloud can\'t be asked, a download stays', () async {
     await watchedVideo();
     await a.later(const Duration(days: 8));

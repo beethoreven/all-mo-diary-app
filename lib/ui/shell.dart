@@ -407,11 +407,9 @@ Future<bool> signOutFlow(BuildContext context, WidgetRef ref, {bool afterRevoke 
   }
   if (!go || !context.mounted) return afterRevoke ? outKeepingData(keptAfterRevoke) : false;
   // Kept now: the main screen gives way to the first-launch page as the data goes.
-  final messenger = ScaffoldMessenger.maybeOf(context);
+  final show = toaster(context);
   final shell = ref.read(shellProvider.notifier);
-  void say(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 5)));
+  void say(String text) => show(text, duration: const Duration(seconds: 5));
   final SignOutResult result;
   try {
     result = await _whileShowing(

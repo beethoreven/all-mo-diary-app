@@ -6,7 +6,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../../core/files.dart';
 import '../../core/log.dart';
@@ -24,7 +23,7 @@ import '../widgets/common.dart';
 /// A fresh scratch folder for this run. Only one run at a time (ExportService.begin), so whatever
 /// an earlier run left behind (the app closed mid-way) can go.
 Future<Directory> _tmp() async {
-  final parent = Directory('${(await getTemporaryDirectory()).path}/${CacheLeftovers.transferFolder}');
+  final parent = await const CacheLeftovers().workDir(CacheLeftovers.transferFolder);
   if (await parent.exists()) await parent.delete(recursive: true);
   return Directory('${parent.path}/${Store.newId()}');
 }
@@ -79,9 +78,10 @@ const signInNeeded = '需要先登入';
 /// [plainImportWord] (ExportService.open refuses them otherwise).
 Future<void> importFlow(BuildContext context, WidgetRef ref) async {
   final picked = await FilePicker.pickFiles(type: FileType.any);
-  final paths = [for (final f in picked) if (f.path != null) f.path!];
-  if (paths.isEmpty) return;
   const leftovers = CacheLeftovers();
+  // Out of the cache folder at once: questions and a sign-in may come before they are read.
+  final paths = [for (final f in picked) if (f.path != null) await leftovers.take(f.path!)];
+  if (paths.isEmpty) return;
   try {
     final kinds = {for (final path in paths) path: await ExportService.kindOf(File(path))};
     final skipped = <ImportSkipped>[];
@@ -109,7 +109,7 @@ Future<void> importFlow(BuildContext context, WidgetRef ref) async {
     await _importPicked(context, ref, [for (final path in left) File(path)], leftovers,
         plainApproved: {...plain.where(left.contains)}, before: skipped, picked: paths.length);
   } finally {
-    // What was picked are the picker's copies in the cache folder (cache_leftovers.dart), and a
+    // What was picked are the picker's copies (cache_leftovers.dart), and a
     // transfer package isn't encrypted: they go however the import ended, the ones it never got to
     // included. The user's own files stay.
     for (final path in paths) {
@@ -196,10 +196,8 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
   // either way), and after that `ref` can no longer be read. Without these the diaries and their images
   // and videos would never be synced, and nobody would hear how it ended or which files were left out.
   final sync = ref.read(syncEngineProvider);
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  void say(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+  final show = toaster(context);
+  void say(String text) => show(text, duration: const Duration(seconds: 8));
   try {
     final imported = await service.importAll(
       files,
@@ -394,10 +392,8 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       download = choice;
     }
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, duration: const Duration(seconds: 8));
     Directory? tmp;
     try {
       final ({String name, int missing, bool saved}) out;
@@ -447,10 +443,8 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
     // Kept from the start: the export goes on when this page is left, and how it ended must be told then
     // too. A file that lacks something, or none at all, would otherwise pass for a complete one.
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, duration: const Duration(seconds: 8));
     Directory? tmp;
     try {
       final String name;

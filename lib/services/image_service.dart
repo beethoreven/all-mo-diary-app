@@ -40,7 +40,7 @@ class PickedImages {
 ///   if that is wider than the screen, width = screen width instead. The stored file *is* the
 ///   shrunk one; zooming in later shows that same file.
 /// - Turned upright by its orientation tag first, then saved as JPEG without EXIF (no location).
-/// - The picker's copy of the original doesn't stay in the cache folder (cache_leftovers.dart).
+/// - The picker's copy of the original doesn't stay on the phone (cache_leftovers.dart).
 class ImageService {
   ImageService(this.store, {ImagePicker? picker, this._leftovers = const CacheLeftovers()})
       : _picker = picker ?? ImagePicker();
@@ -62,7 +62,9 @@ class ImageService {
     for (final path in chosen.skip(Limits.imagesAtOnce)) {
       await _leftovers.removePicked(path);
     }
-    return PickedImages(chosen.take(Limits.imagesAtOnce).toList(), over: max(0, chosen.length - Limits.imagesAtOnce));
+    // All of them out of the cache folder at once: the last waits until the others are shrunk.
+    final taken = [for (final path in chosen.take(Limits.imagesAtOnce)) await _leftovers.take(path)];
+    return PickedImages(taken, over: max(0, chosen.length - Limits.imagesAtOnce));
   }
 
   /// The full-size originals, EXIF included, whether they were stored or not.

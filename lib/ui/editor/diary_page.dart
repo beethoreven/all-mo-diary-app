@@ -396,13 +396,13 @@ class _DiaryPageState extends ConsumerState<DiaryPage> with WidgetsBindingObserv
     if (!first || !mounted) return;
     final typed = await showDialog<bool>(context: context, builder: (_) => const _TypeToDeleteDialog());
     if (typed != true || !mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
+    final show = toaster(context);
     final sync = ref.read(syncEngineProvider);
     await _store.delete(_saved!.id);
     unawaited(sync.syncNow());
     if (!mounted) return;
     Navigator.pop(context);
-    messenger.showSnackBar(const SnackBar(content: Text('日記已刪除')));
+    show('日記已刪除');
   }
 
   Future<void> _changeDay(int year, int? month, int? day) async {

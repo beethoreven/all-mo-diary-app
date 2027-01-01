@@ -13,7 +13,7 @@ void main() {
   setUp(() {
     dir = Directory.systemTemp.createTempSync('amd_leftovers_');
     cache = Directory(p.join(dir.path, 'cache'))..createSync();
-    leftovers = CacheLeftovers(() async => cache);
+    leftovers = CacheLeftovers(() async => cache, () async => dir);
   });
 
   tearDown(() => dir.deleteSync(recursive: true));
@@ -81,6 +81,34 @@ void main() {
     });
   });
 
+  group('take', () {
+    List<File> work() => Directory(p.join(dir.path, 'work')).listSync(recursive: true).whereType<File>().toList();
+
+    test('a picker\'s copy leaves the cache folder with its name, and is removed like one', () async {
+      final paths = [
+        for (final id in [uuid, uuid2]) await leftovers.take(put('file_picker/$id/a.amd').path),
+      ];
+      expect(cache.listSync(), isEmpty);
+      expect([for (final path in paths) p.basename(path)], ['a.amd', 'a.amd']);
+      expect(File(paths.first).readAsBytesSync(), [1, 2, 3]);
+      for (final path in paths) {
+        await leftovers.removePicked(path);
+      }
+      expect(work(), isEmpty);
+    });
+
+    test('the user\'s own file stays where it is, and so does one that can\'t be moved', () async {
+      final own = put('Download/transfer.zip', under: dir);
+      expect(await leftovers.take(own.path), own.path);
+      expect(own.existsSync(), isTrue);
+      final copy = put('$uuid/IMG_0001.jpg');
+      expect(await CacheLeftovers(() async => cache, () async => throw StateError('no folder')).take(copy.path), copy.path);
+      expect(copy.existsSync(), isTrue);
+      final gone = p.join(cache.path, uuid, 'gone.jpg');
+      expect(await leftovers.take(gone), gone);
+    });
+  });
+
   group('sweep', () {
     test('what earlier runs left goes: the pickers\' copies, a save cut off and the transfer scratch folder; the rest stays',
         () async {
@@ -91,6 +119,9 @@ void main() {
       put('${CacheLeftovers.transferFolder}/run1/images/i1.jpg');
       put('file_picker_save/save123.tmp'); // an unencrypted export saved over a file, cut off
       // Downloads of cloud-only pictures and videos (Store.cachedMediaFile), and anything else.
+      put('work/picked/$uuid/a.amd', under: dir);
+      put('work/${CacheLeftovers.transferFolder}/run1/import.zip', under: dir);
+      final arriving = put('work/download/cloud.mp4.part', under: dir); // Store.dropAbandonedDownloads
       put('images/cloud.jpg');
       put('videos/cloud.mp4');
       put('not-a-picker-folder/file');
@@ -102,6 +133,7 @@ void main() {
           ['$uuid.jpg', 'images', 'not-a-picker-folder', 'videos']);
       expect(has('images/cloud.jpg'), isTrue);
       expect(has('videos/cloud.mp4'), isTrue);
+      expect(Directory(p.join(dir.path, 'work')).listSync(recursive: true).whereType<File>().map((f) => f.path), [arriving.path]);
     });
 
     test('no cache folder, or no way to find it, is not an error', () async {

@@ -25,7 +25,8 @@ void main() {
         imagesDir: Directory('${dir.path}/files/images'),
         videosDir: Directory('${dir.path}/files/videos'),
         cacheDir: Directory('${dir.path}/cache/images'),
-        videoCacheDir: Directory('${dir.path}/cache/videos'));
+        videoCacheDir: Directory('${dir.path}/cache/videos'),
+        downloadDir: Directory('${dir.path}/files/work/download'));
   });
 
   tearDown(() async {
@@ -35,7 +36,7 @@ void main() {
 
   Housekeeping create({Duration? interval, DateTime Function() now = DateTime.now}) {
     Directory('${dir.path}/no_backup').createSync();
-    final leftovers = CacheLeftovers(() async => Directory('${dir.path}/cache'));
+    final leftovers = CacheLeftovers(() async => Directory('${dir.path}/cache'), () async => Directory('${dir.path}/files'));
     final fonts = FontManager(Directory('${dir.path}/files/fonts'));
     final diagnostics = Diagnostics(store)..noBackupDir = '${dir.path}/no_backup';
     return interval == null
@@ -76,6 +77,9 @@ void main() {
     put('cache/videos/unused.mp4', hour);
     put('cache/file_picker/0e9d5f7e-1111-2222-3333-444455556666/old.amd', hour);
     put('cache/amd_transfer/x/export.zip', hour);
+    put('files/work/amd_transfer/x/export.zip', hour);
+    put('files/work/picked/x/IMG_0001.jpg', hour);
+    put('files/work/download/a.jpg.1.part', hour * 2);
     put('files/images/unused.jpg', hour);
     put('files/videos/unused.mp4.part', day);
     put('files/fonts/3.otf.part', hour);
@@ -119,6 +123,9 @@ void main() {
       put('cache/0e9d5f7e-1111-2222-3333-444455556666/IMG_0001.jpg', hour),
       put('cache/file_picker/0e9d5f7e-1111-2222-3333-444455556666/a.amd', hour),
       put('cache/amd_transfer/x/import.zip', hour),
+      put('files/work/amd_transfer/x/import.zip', hour),
+      put('files/work/picked/x/a.amd', hour),
+      put('files/work/download/new.mp4.1.part', hour ~/ 2),
       put('files/images/unused.jpg', hour),
     ];
     await housekeeping.onReturn();
@@ -136,6 +143,9 @@ void main() {
       'cache/$uuid/IMG_0001.jpg',
       'cache/file_picker/$uuid/a.amd',
       'cache/amd_transfer/$uuid/import.zip',
+      'files/work/amd_transfer/$uuid/import.zip',
+      'files/work/picked/$uuid/a.amd',
+      'files/work/download/a.mp4.1.part',
       'files/images/unused.jpg',
       'files/videos/unused.mp4',
       'files/videos/v.mp4.part',
@@ -145,7 +155,7 @@ void main() {
     ]) {
       put(path, day * 8);
     }
-    for (final folder in ['cache/$uuid', 'cache/file_picker', 'cache/amd_transfer']) {
+    for (final folder in ['cache/$uuid', 'cache/file_picker', 'cache/amd_transfer', 'files/work/amd_transfer/$uuid', 'files/work/picked/$uuid']) {
       Process.runSync('touch', ['-t', '202601010000', '${dir.path}/$folder']);
     }
     final kept = [

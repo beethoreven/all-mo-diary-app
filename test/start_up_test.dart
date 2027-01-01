@@ -57,6 +57,8 @@ void main() {
       put('cache/images/unused.jpg', hour),
       put('cache/images/x.jpg.0e9d5f7e-1111-2222-3333-444455556666.part', hour * 2),
       put('cache/file_picker/0e9d5f7e-1111-2222-3333-444455556666/old.amd', hour),
+      put('files/work/picked/0e9d5f7e-1111-2222-3333-444455556666/IMG_0001.jpg', hour),
+      put('files/work/download/x.jpg.1.part', hour * 2),
       put('no_backup/last_native_crash.txt', day * 8),
     ];
     final kept = put('files/fonts/3.otf', day * 30);

@@ -28,6 +28,7 @@ import 'package:allmodiary/ui/editor/toolbar.dart';
 import 'package:allmodiary/ui/editor/video_player_page.dart';
 import 'package:allmodiary/ui/editor/video_trim_page.dart';
 import 'package:allmodiary/ui/settings/import_export_page.dart';
+import 'package:allmodiary/ui/widgets/common.dart';
 import 'package:allmodiary/ui/widgets/mood.dart';
 import 'package:archive/archive.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -644,7 +645,7 @@ void main() {
     addTearDown(() {
       PathProviderPlatform.instance = paths;
       FilePickerPlatform.instance = pickers;
-      cache.deleteSync(recursive: true);
+      _CacheFolder.remove(cache);
     });
     File copyOf(String name, Map<String, List<int>> entries) {
       final archive = Archive();
@@ -666,12 +667,15 @@ void main() {
     Future<void> importFile(File file, String message) async {
       picker.next = file.path;
       await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
-      // Every zip is taken for a file that isn't encrypted.
+      // Every zip is taken for a file that isn't encrypted. While the question is open Android empties the
+      // cache folder: what was picked is out of its reach by then.
+      await waitForPlainWarning(tester);
+      cache.deleteSync(recursive: true);
       await answerPlainWarning(tester);
       // The import reads and writes real files, so it gets turns until it is done. A spinner shows
       // meanwhile, so no pumpAndSettle.
       var said = false;
-      for (var i = 0; i < 300 && !(said && service.step.value == null && !file.existsSync()); i++) {
+      for (var i = 0; i < 300 && !(said && service.step.value == null && _CacheFolder.work(cache).isEmpty); i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
         await tester.pump(const Duration(milliseconds: 50));
         said = said || find.textContaining(message).evaluate().isNotEmpty;
@@ -692,12 +696,11 @@ void main() {
     });
     await importFile(package, '匯入完成：新增 1 篇');
     expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 10))))!.title, '搬過來的');
-    expect(package.existsSync(), isFalse, reason: 'a transfer package is not encrypted: its copy must not stay');
+    expect(_CacheFolder.work(cache), isEmpty, reason: 'a transfer package is not encrypted: its copy must not stay');
 
     final photos = copyOf('photos.zip', {'a.jpg': [1, 2]});
     await importFile(photos, '這不是全心日記的匯出檔');
-    expect(photos.existsSync(), isFalse, reason: 'a refused file\'s copy doesn\'t stay either');
-    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+    expect(_CacheFolder.work(cache), isEmpty, reason: 'a refused file\'s copy doesn\'t stay either');
 
     // Several files picked at once: the one that can't be imported is named with its reason, the
     // others come in, and no copy stays.
@@ -722,7 +725,7 @@ void main() {
     await settle(tester);
     expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 12))))!.title, '第一包');
     expect((await tester.runAsync(() => store.diaryOn(const Day(2026, 11, 13))))!.title, '第三包');
-    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+    expect(_CacheFolder.work(cache), isEmpty);
   });
 
   group('changing month', () {
@@ -844,6 +847,53 @@ void main() {
     expect(find.byTooltip('刪除字體'), findsOneWidget);
   });
 
+  group('messages are above everything', () {
+    void expectOnTop(String text) => expect(find.text(text).hitTestable(), findsOneWidget, reason: text);
+
+    appTest('over a dialog that is open and one opened afterwards, and it can still be answered', (tester) async {
+      await pumpApp(tester);
+      final page = tester.element(find.text('小明的日記'));
+      for (final question in ['先開的', '後開的']) {
+        confirmDialog(page, message: question).ignore();
+        await tester.pump(const Duration(milliseconds: 500));
+        if (question == '先開的') toast(page, '儲存沒有成功', duration: const Duration(seconds: 5));
+        await tester.pump();
+        expectOnTop('儲存沒有成功');
+        expect(find.text('確定').hitTestable(), findsOneWidget);
+      }
+      await tester.pump(const Duration(seconds: 5));
+      expect(find.text('儲存沒有成功'), findsNothing);
+      await tester.tap(find.text('取消').last);
+      await settle(tester);
+      await tester.tap(find.text('取消'));
+      await settle(tester);
+    });
+
+    appTest('over a bottom sheet, and above the keyboard', (tester) async {
+      await pumpApp(tester);
+      final page = tester.element(find.text('小明的日記'));
+      showModalBottomSheet<void>(context: page, isScrollControlled: true, builder: (_) => const SizedBox(height: 700)).ignore();
+      await settle(tester);
+      toast(page, '測試提示');
+      await tester.pump();
+      expectOnTop('測試提示');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+      await tester.pump();
+      expectOnTop('測試提示');
+      expect(tester.getRect(find.text('測試提示')).bottom, lessThan(500));
+      await tester.tap(find.text('測試提示'));
+      await tester.pump();
+      expect(find.text('測試提示'), findsNothing, reason: 'a tap takes it away');
+    });
+
+    test('nothing shows a SnackBar: a dialog would cover it', () {
+      for (final f in Directory('lib').listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
+        final code = f.readAsLinesSync().where((l) => !l.trimLeft().startsWith('//')).join('\n');
+        expect(code, isNot(matches(RegExp('SnackBar|ScaffoldMessenger|MaterialBanner'))), reason: f.path);
+      }
+    });
+  });
+
   appTest('several pictures at once are put where the cursor is, in the order chosen', (tester) async {
     final phone = FlutterImageCompressPlatform.instance;
     FlutterImageCompressPlatform.instance = FakeCompress();
@@ -858,7 +908,7 @@ void main() {
         ]))!;
     final store = await pumpApp(tester, overrides: [
       imageServiceProvider.overrideWith((ref) => ImageService(ref.watch(storeProvider),
-          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache))),
+          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache, () async => Directory('${noBackup.path}/support')))),
     ]);
     await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有日記$')));
     await settle(tester);
@@ -1363,7 +1413,7 @@ void main() {
     addTearDown(() {
       PathProviderPlatform.instance = paths;
       FilePickerPlatform.instance = pickers;
-      cache.deleteSync(recursive: true);
+      _CacheFolder.remove(cache);
     });
     final archive = Archive();
     final data = utf8.encode(jsonEncode({
@@ -1436,7 +1486,7 @@ void main() {
       addTearDown(() {
         PathProviderPlatform.instance = paths;
         FilePickerPlatform.instance = pickers;
-        cache.deleteSync(recursive: true);
+        _CacheFolder.remove(cache);
       });
     });
 
@@ -1466,10 +1516,7 @@ void main() {
     Finder plainButton() => find.widgetWithText(FilledButton, '不加密匯出');
 
     /// What the app's scratch folder holds (export and import).
-    List<FileSystemEntity> scratch() {
-      final dir = Directory(p.join(cache.path, 'amd_transfer'));
-      return dir.existsSync() ? dir.listSync(recursive: true).whereType<File>().toList() : [];
-    }
+    List<FileSystemEntity> scratch() => _CacheFolder.work(cache, CacheLeftovers.transferFolder);
 
     /// Gives real file work turns until [done].
     Future<void> waitFor(WidgetTester tester, bool Function() done) async {
@@ -2412,7 +2459,7 @@ class _CountingHousekeeping extends Housekeeping {
   Future<void> onReturn() async => returns++;
 }
 
-/// The phone's folders in tests: only the cache folder, at [cache].
+/// The phone's folders in tests: the cache folder, at [cache], and the app's own next to it.
 class _CacheFolder extends PathProviderPlatform {
   _CacheFolder(this.cache);
 
@@ -2420,6 +2467,21 @@ class _CacheFolder extends PathProviderPlatform {
 
   @override
   Future<String?> getTemporaryPath() async => cache;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => '${cache}_support';
+
+  /// What is in the app's folder for files being worked on.
+  static List<File> work(Directory cache, [String folder = '']) {
+    final dir = Directory(p.join('${cache.path}_support', 'work', folder));
+    return dir.existsSync() ? dir.listSync(recursive: true).whereType<File>().toList() : [];
+  }
+
+  static void remove(Directory cache) {
+    for (final dir in [cache, Directory('${cache.path}_support')]) {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    }
+  }
 }
 
 /// The system file picker: hands over the file at [next], or nothing.

@@ -1525,11 +1525,11 @@ class SyncEngine extends ChangeNotifier {
   Future<void> _transfer(CloudStore cloud, String fileId, String? expected, File target, Duration? limit,
       void Function(int received, int? total)? onProgress) async {
     final generation = _generation;
-    await target.parent.create(recursive: true);
     // A temporary file of its own per attempt: on timeout the download is abandoned but keeps
     // writing, and with a shared name it would write into the next attempt's file — after that
     // one was renamed, into the target itself.
-    final tmp = File('${target.path}.${Store.newId()}.part');
+    final tmp = store.downloadFile(target);
+    await tmp.parent.create(recursive: true);
     final transfer = cloud.downloadToFile(fileId, tmp, onProgress: onProgress);
     try {
       await (limit == null ? transfer : transfer.timeout(limit));
@@ -1539,7 +1539,11 @@ class SyncEngine extends ChangeNotifier {
       // ★ Signed out meanwhile (with the phone's data deleted): what was downloaded for the account before
       //   isn't left on the phone.
       if (generation != _generation) throw const CloudError('other', '已經登出');
-      await tmp.rename(target.path);
+      await moveFile(tmp, target);
+      if (generation != _generation) {
+        await deleteIfThere(target);
+        throw const CloudError('other', '已經登出');
+      }
     } catch (_) {
       await deleteIfThere(tmp);
       // Given up on, the transfer still goes on, and when the cloud hadn't answered yet it only now

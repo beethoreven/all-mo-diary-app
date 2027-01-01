@@ -51,10 +51,12 @@ enum Applied {
 
 /// All reads and writes of local data go through here.
 class Store {
-  Store(this.db, {required this.imagesDir, Directory? videosDir, Directory? cacheDir, Directory? videoCacheDir})
+  Store(this.db,
+      {required this.imagesDir, Directory? videosDir, Directory? cacheDir, Directory? videoCacheDir, Directory? downloadDir})
       : videosDir = videosDir ?? Directory('${imagesDir.path}_videos'),
         cacheDir = cacheDir ?? Directory('${imagesDir.path}_cache'),
-        videoCacheDir = videoCacheDir ?? Directory('${(videosDir ?? Directory('${imagesDir.path}_videos')).path}_cache');
+        videoCacheDir = videoCacheDir ?? Directory('${(videosDir ?? Directory('${imagesDir.path}_videos')).path}_cache'),
+        downloadDir = downloadDir ?? Directory('${imagesDir.path}_downloads');
 
   final AppDb db;
 
@@ -69,6 +71,10 @@ class Store {
 
   /// cache/videos/: cloud-only videos downloaded for playing.
   final Directory videoCacheDir;
+
+  /// files/work/download/: what is still on its way into the two cache folders. Not in them: Android empties
+  /// those whenever storage runs low, even while the app is in use.
+  final Directory downloadDir;
 
   static String newId() => text_rules.newId();
 
@@ -319,7 +325,7 @@ class Store {
   /// The phone's own images and videos and the cached ones, with whatever work under way left there (`.part`
   /// files). Throws when one can't be deleted.
   Future<void> deleteAllLocalFiles() async {
-    for (final dir in [imagesDir, videosDir, cacheDir, videoCacheDir]) {
+    for (final dir in [imagesDir, videosDir, cacheDir, videoCacheDir, downloadDir]) {
       if (await dir.exists()) await dir.delete(recursive: true);
     }
   }
@@ -690,11 +696,18 @@ class Store {
     return true;
   }
 
-  /// Deletes what downloads left in the cache folder that the app was closed during.
+  /// Where to write a download for [target] until it is whole.
+  File downloadFile(File target) {
+    final cached = MediaKind.values.any((k) => target.parent.path == _cacheDir(k).path);
+    return File('${(cached ? downloadDir : target.parent).path}/${target.uri.pathSegments.last}.${newId()}.part');
+  }
+
+  /// Deletes what downloads left that the app was closed during. In the cache folders too: older versions
+  /// wrote there, and a finished one may have to be copied there ([moveFile]).
   Future<void> dropAbandonedDownloads() async {
     final abandoned = DateTime.now().subtract(Timing.partAbandoned);
-    for (final kind in MediaKind.values) {
-      for (final file in await _filesIn(_cacheDir(kind))) {
+    for (final dir in [downloadDir, for (final kind in MediaKind.values) _cacheDir(kind)]) {
+      for (final file in await _filesIn(dir)) {
         if (!file.path.endsWith('.part')) continue;
         try {
           if ((await file.lastModified()).isBefore(abandoned)) await file.delete();

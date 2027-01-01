@@ -58,7 +58,9 @@ App 只在四件事上用到後端：每天一次的檢查（強制更新門檻�
 
 App 在手機上留下的每一種暫存檔都由 App 自己刪，最多留 7 天。Android 只在空間不足或 App 很久沒開時才清暫存區，不能靠它。
 
-- **選進來的檔案**：Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。匯入的檔案與加進日記的照片原圖，讀完就刪掉這份副本。使用者自己的檔案不動。
+反過來，正在處理的檔案也不能放在暫存區：手機空間不足時，Android 大約每分鐘清一次所有 App 的暫存區，正在使用的 App、剛寫好的檔案也一樣。所以選好還在排隊的圖片、匯入檔、匯出匯入的工作檔，以及下載到一半的圖片與影片，都放在 App 自己的資料夾（`files/work/`，不在自動備份的範圍）。暫存區只放不見了也能再下載的東西。
+
+- **選進來的檔案**：Android 的選檔與選圖畫面交給 App 的不是原檔，而是放在 App 暫存區的一份副本。選好就先把它搬到 `files/work/`，匯入的檔案與加進日記的照片原圖，讀完就刪。使用者自己的檔案不動。
 - **已經在雲端的圖片與影片**（剛上傳的，或下載來看的）：7 天沒看就刪，但每一個都先問過雲端還有沒有。雲端已經沒有的話，手機上這一份就是最後一份，會改回手機的正本並重新上傳。問不到雲端時（沒有網路、沒有登入、登入的是別的帳號）先留著，問得到時再刪。日記刪掉，或圖片從日記拿掉，也會刪；還沒上傳的最多再留 7 天（原因見上面）。
 - **匯出與匯入的工作檔**：做完就刪。匯出時從雲端下載的圖片與影片，裝進匯出檔就刪。
 - **做到一半 App 被關掉留下的檔案**：下次打開 App 時刪，下載與轉檔的半成品要超過 1 小時沒有動。
@@ -226,7 +228,9 @@ Several files can be picked at once and are imported one after another. A file t
 
 The app itself deletes every kind of temporary file it leaves on the phone, after 7 days at the latest. Android only clears the cache folder when storage runs low or the app hasn't been opened for a long time, which is nothing to rely on.
 
-- **Picked files**: Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. For a file being imported and for the original of a picture added to a diary, that copy is removed as soon as it has been read. The user's own files are untouched.
+Nor may a file being worked on be in the cache folder: when storage runs low, Android empties every app's cache folder about once a minute, also that of the app in use and files just written. So pictures waiting their turn, files to import, the working files of an export or import and half-finished downloads of images and videos are in a folder of the app's own (`files/work/`, not in the automatic backup). The cache folder only holds what can be downloaded again.
+
+- **Picked files**: Android's file and image pickers don't hand the app the original: they give it a copy in the app's cache folder. It is moved to `files/work/` as soon as it is picked; a file being imported and the original of a picture added to a diary are removed as soon as they have been read. The user's own files are untouched.
 - **Images and videos that are in the cloud** (just uploaded, or downloaded to be looked at): gone after 7 days without being looked at, but Drive is asked first whether it still has each one. When it doesn't, the phone holds the last copy: it becomes the phone's own again and uploads. While Drive can't be asked (offline, signed out, another account) the file stays until it can. They also go when the diary is deleted or the image is taken out of it; one not uploaded yet may stay up to 7 more days (see above).
 - **Working files of an export or import**: gone when it is over. What an export downloads from the cloud is deleted once it is packed.
 - **What is left when the app is closed half-way**: deleted the next time the app is opened; a half-finished download or video only after an hour without a change.

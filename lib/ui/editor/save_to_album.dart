@@ -22,11 +22,11 @@ class _SaveToAlbumButtonState extends State<SaveToAlbumButton> {
   bool _busy = false;
 
   Future<void> _save(Future<String> Function() save) async {
+    final show = toaster(context); // Told even when the page was left meanwhile.
     setState(() => _busy = true);
     final said = await save();
-    if (!mounted) return;
-    setState(() => _busy = false);
-    toast(context, said);
+    show(said);
+    if (mounted) setState(() => _busy = false);
   }
 
   @override

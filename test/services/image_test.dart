@@ -45,13 +45,17 @@ void main() {
       ];
 
   ImageService serviceFor(FakePicker picker) =>
-      ImageService(store, picker: picker, leftovers: CacheLeftovers(() async => cache));
+      ImageService(store, picker: picker, leftovers: CacheLeftovers(() async => cache, () async => dir));
+
+  List<File> waiting() => Directory('${dir.path}/work/picked').listSync(recursive: true).whereType<File>().toList();
 
   test('pictures are stored in the order chosen, one that fails doesn\'t stop the others, no copy stays', () async {
     final picker = FakePicker(await pickedCopies([40, 0, 50]));
     final images = serviceFor(picker);
     final picked = await images.pick();
     expect((picker.limit, picked.paths.length, picked.over), (10, 3, 0));
+    // Android empties the cache folder while they wait their turn.
+    cache.deleteSync(recursive: true);
     final done = <int>[];
     final added = await images.addAll(picked, screen, onDone: done.add);
     expect([for (final a in added) (a.width, a.height)], [(40, 30), (50, 30)]);
@@ -59,14 +63,15 @@ void main() {
     expect(done, [1, 2, 3]);
     expect(picked.summary(failed: 1), '有 1 張沒有加入，請再試一次');
     await images.discard(picked);
-    expect(cache.listSync(), isEmpty);
+    expect(waiting(), isEmpty);
   });
 
   test('a picker that hands over more than ten: the first ten are taken, and the user is told', () async {
     final paths = await pickedCopies([for (var i = 0; i < 12; i++) 4]);
     final picked = await serviceFor(FakePicker(paths)).pick();
-    expect(picked.paths, paths.take(10));
-    expect(cache.listSync(), hasLength(10), reason: 'the copies of the other two are gone');
+    expect(picked.paths, hasLength(10));
+    expect(waiting(), hasLength(10));
+    expect(cache.listSync(), isEmpty, reason: 'the copies of the other two are gone');
     expect(picked.summary(failed: 0), '一次最多加入 10 張，多選的 2 張沒有加入');
   });
 

@@ -3,14 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../theme.dart';
 
-/// A short message at the bottom of the screen.
-void toast(BuildContext context, String message, {Duration duration = const Duration(seconds: 2)}) {
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  if (messenger == null) return;
-  messenger
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(message), duration: duration));
-}
+export 'toast.dart';
 
 /// A yes/no question. Returns true only when [confirm] is pressed.
 Future<bool> confirmDialog(
